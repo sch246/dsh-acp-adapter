@@ -120,14 +120,26 @@ export function acpSessionView(
     dedicatedAcpRoute: (provider) => {
       const agent = ctx.get('agents', false)?.get(session.id)
       const presets = ctx.get('agentPresets', false)
+      const sessionPreset = presets?.presetForSession(session)
+      const composed = agent ? presets?.composedPreset(agent.ctx) : undefined
+      const isDedicated = (p: string | null | undefined): boolean => p === 'acp-adapter' || p === 'acp-minimal'
       return (
         agent?.session === session &&
         session.header.origin !== 'subagent' &&
         !session.header.isSeeded &&
-        presets?.presetForSession(session) === 'acp-adapter' &&
-        presets.composedPreset(agent.ctx) === 'acp-adapter' &&
+        isDedicated(sessionPreset) &&
+        composed === sessionPreset &&
         (agent.model.current()?.provider ?? ctx.get('agentDefaultModel', false)?.currentSelection().provider) ===
           provider
+      )
+    },
+    get minimalAcp() {
+      const agent = ctx.get('agents', false)?.get(session.id)
+      const presets = ctx.get('agentPresets', false)
+      if (!presets) return false
+      return (
+        presets.presetForSession(session) === 'acp-minimal' ||
+        (agent !== undefined && presets.composedPreset(agent.ctx) === 'acp-minimal')
       )
     },
     managedModelRoute: (provider, source) => {
@@ -140,13 +152,13 @@ export function acpSessionView(
     committedNamedModel: (provider) => {
       const agent = ctx.get('agents', false)?.get(session.id)
       const route = session.requestHeader()?.config
+      const composed = agent ? ctx.get('agentPresets', false)?.composedPreset(agent.ctx) : undefined
       return (
         agent?.session === session &&
         session.header.origin !== 'subagent' &&
         route?.provider === provider &&
         acpModelSelection(route.model).kind === 'declared-model' &&
-        (permitsOrdinaryModelScope(ctx, agent) ||
-          ctx.get('agentPresets', false)?.composedPreset(agent.ctx) === 'acp-adapter')
+        (permitsOrdinaryModelScope(ctx, agent) || composed === 'acp-adapter' || composed === 'acp-minimal')
       )
     },
     header: session.header,

@@ -521,6 +521,19 @@ export interface AcpSessionControlsTarget {
   readonly preselectionRevision?: number
 }
 
+export interface AcpAvailableCommandView {
+  readonly name: string
+  readonly description?: string
+  readonly inputHint?: string
+}
+
+export interface AcpVendorSubagentAddress {
+  readonly parentSessionId: string
+  readonly childSessionId: string
+  readonly mode: 'continuable' | 'one-shot'
+  readonly label: string
+}
+
 export interface AcpAgentSessionSnapshotView {
   /** Only a discovery hint. No write has been acknowledged by this conversation's Agent. */
   readonly preselection?: true
@@ -547,11 +560,14 @@ export interface AcpAgentSessionSnapshotView {
   }
   readonly freshness: 'live' | 'stale'
   readonly editable: boolean
+  readonly executionPhase?: 'idle' | 'active' | 'waiting_subagents'
+  readonly subagentWaiting?: boolean
   readonly configOptions: readonly AcpConfigOption[] | null
   readonly modes: readonly AcpAgentModeView[] | null
   readonly currentModeId: string | null
   readonly contextUsage: AcpContextUsageView | null
   readonly note: string | null
+  readonly availableCommands?: readonly AcpAvailableCommandView[]
 }
 
 /** Current controls, not a durable event log. Each connection opens with a fresh baseline. */

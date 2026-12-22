@@ -99,10 +99,56 @@ export function agyFields(payload: unknown): AccountFields {
       key,
       minutes: null,
       remainingPercent: Math.round(bucket.remaining_fraction * 10000) / 100,
-      resetsAt: Number.isFinite(reset) ? reset : null,
+      resetsAt: Number.isFinite(reset) && reset > 86_400_000 ? reset : null,
     })
   }
   return { plan: label(snapshot.plan_tier), credits: null, windows }
+}
+
+function agyWindowMinutes(value: unknown): number | null {
+  if (typeof value !== 'string') return null
+  const raw = value.trim().toLowerCase()
+  if (raw === 'weekly' || raw === '7d') return 10080
+  if (raw === 'daily' || raw === '1d') return 1440
+  const hours = /^(\d+)h$/.exec(raw)
+  if (hours) return Number(hours[1]) * 60
+  const mins = /^(\d+)m$/.exec(raw)
+  if (mins) return Number(mins[1])
+  return null
+}
+
+export function agyUsageCliFields(payload: unknown): AccountFields {
+  const snapshot = record(payload)
+  const statusText = `${typeof snapshot.status === 'string' ? snapshot.status : ''} ${typeof snapshot.error === 'string' ? snapshot.error : ''}`
+  if (/unauth|not logged in|not signed in|sign in|login required|auth_required/i.test(statusText))
+    return { signInRequired: true, plan: null, credits: null, windows: [] }
+  const data = record(record(snapshot.command).data)
+  const groups = Array.isArray(data.groups) ? data.groups : Array.isArray(snapshot.groups) ? snapshot.groups : []
+  const windows: AcpAccountWindow[] = []
+  for (const rawGroup of groups) {
+    const group = record(rawGroup)
+    const groupName = label(group.name)
+    const buckets = Array.isArray(group.buckets) ? [...group.buckets] : []
+    buckets.sort((a, b) => (agyWindowMinutes(record(a).window) ?? 1e9) - (agyWindowMinutes(record(b).window) ?? 1e9))
+    for (const rawBucket of buckets) {
+      const bucket = record(rawBucket)
+      if (windows.length >= 32 || !percent(bucket.remaining_fraction, 1)) continue
+      const id =
+        typeof bucket.id === 'string' && /^[\w.-]{1,80}$/.test(bucket.id) ? bucket.id : `bucket-${windows.length}`
+      const minutes = agyWindowMinutes(bucket.window)
+      const reset = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN
+      const period = minutes === 10080 ? 'secondary' : 'primary'
+      windows.push({
+        key: `${period}:${id}`,
+        ...(groupName !== null ? { bucketName: groupName } : {}),
+        minutes,
+        remainingPercent: Math.round(bucket.remaining_fraction * 10000) / 100,
+        resetsAt: Number.isFinite(reset) && reset > 86_400_000 ? reset : null,
+      })
+    }
+  }
+  const plan = label(snapshot.plan_tier) ?? label(data.plan_tier) ?? label(data.tier)
+  return { plan, credits: null, windows }
 }
 
 export function hasAccountFields(fields: AccountFields): boolean {

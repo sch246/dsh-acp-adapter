@@ -22,6 +22,8 @@ export type {
   AcpActivityView,
   AcpAuditSummaryCode,
   AcpAuditTimelineEntry,
+  AcpAvailableCommandView,
+  AcpVendorSubagentAddress,
   AcpRecoveryView,
   AcpRecoveryFrame,
   AcpAgentSessionSnapshotView,

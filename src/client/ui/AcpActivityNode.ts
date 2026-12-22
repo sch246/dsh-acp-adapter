@@ -4,7 +4,16 @@ import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { activityDiffsOf } from '../../contract/activity-diffs.ts'
 import { activityHostTerminalOutcome } from '../../contract/terminal-outcome.ts'
 import { activityHostToolControlOutcome } from '../../contract/tool-control-outcome.ts'
-import { createElement as h, useCallback, useEffect, useRef, useState, useSyncExternalStore, useMemo } from 'react'
+import {
+  Fragment,
+  createElement as h,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  useMemo,
+} from 'react'
 import type { ReactNode } from 'react'
 import type { ToolCallBlock, ChatNodeViewProps, ChatConversationViewNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import {
@@ -87,7 +96,7 @@ function statusLabel(status: AcpActivityView['status'], t: ActivityNodeProps['t'
   return t(key[status])
 }
 
-function detailValue(row: AcpActivityView): unknown {
+export function detailValue(row: AcpActivityView): unknown {
   if (row.rawDetail === undefined) return row.rawDetailRef
   try {
     return JSON.parse(row.rawDetail) as unknown
@@ -285,6 +294,7 @@ function projectionLinkOnly(value: unknown): boolean {
 
 function projectionMetadata(value: unknown): value is Record<string, unknown> {
   if (!record(value)) return false
+  if (value.kind === 'agy-subagent-live') return false
   if (typeof value.projectedChildSessionId === 'string') return true
   return typeof value.sourceToolCallId === 'string' && value.projection === 'unavailable'
 }
@@ -382,7 +392,7 @@ function activityTitle(row: AcpActivityView, t: ActivityNodeProps['t']): string 
  * into the source call. This leaves exactly one visible row per ACP Tool call.
  */
 export function visibleActivityRows(rows: readonly AcpActivityView[]): readonly ActivityPresentationRow[] {
-  const projectionRows = rows.filter((row) => projectionMetadata(detailValue(row)))
+  const projectionRows = rows.filter((row) => projectionMetadata(detailValue(row)) || isAgySubagentLiveRow(row))
   const delegationWindows = projectionRows.flatMap((projectionRow) => {
     const detail = detailValue(projectionRow)
     if (!projectionMetadata(detail) || typeof detail.sourceToolCallId !== 'string') return []
@@ -444,10 +454,264 @@ function contentText(value: unknown): string {
   return text ?? (hasMeaningfulDetail(value) ? json(value) : '')
 }
 
+function formatCompactTok(n: unknown): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}K`
+  return String(Math.trunc(n))
+}
+
+function formatElapsedMs(ms: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ''
+  const sec = Math.floor(ms / 1e3)
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  return rem === 0 ? `${min}m` : `${min}m${rem}s`
+}
+
+export function isAgySubagentLiveRow(row: AcpActivityView | undefined): boolean {
+  if (row?.kind !== 'delegated') return false
+  const detail = detailValue(row)
+  return record(detail) && detail.kind === 'agy-subagent-live'
+}
+
+function AgyLiveElapsed({
+  startedAt,
+  completedAt,
+  updatedAt,
+  running,
+}: {
+  readonly startedAt: unknown
+  readonly completedAt?: unknown
+  readonly updatedAt?: unknown
+  readonly running: boolean
+}): ReactNode {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!running) return
+    const id = setInterval(() => setNow(Date.now()), 1e3)
+    return () => clearInterval(id)
+  }, [running])
+  if (typeof startedAt !== 'number') return null
+  const updated = typeof updatedAt === 'number' ? updatedAt : undefined
+  const end =
+    typeof completedAt === 'number'
+      ? completedAt
+      : running
+        ? Math.max(now, updated ?? startedAt)
+        : (updated ?? now)
+  const text = formatElapsedMs(end - startedAt)
+  return text ? h('span', null, text) : null
+}
+
+function agyLiveRowElement({
+  row,
+  agyLive,
+  t,
+  openFile,
+  onOpenProjectedChild,
+  open = false,
+  onToggle = () => undefined,
+}: {
+  readonly row: AcpActivityView
+  readonly agyLive: Record<string, unknown>
+  readonly t: ActivityNodeProps['t']
+  readonly openFile?: ActivityNodeProps['openFile']
+  readonly onOpenProjectedChild?: (parentSessionId: string, childSessionId: string) => void
+  readonly open?: boolean
+  readonly onToggle?: () => void
+}): ReactNode {
+  const isZh = t('activity.kind.delegated') === '子智能体详情'
+  const role = typeof agyLive.role === 'string' && agyLive.role.length > 0 ? agyLive.role : row.presentation
+  const title = `${isZh ? '子代理' : 'Subagent'} · ${role}`
+  const steps = Array.isArray(agyLive.steps) ? (agyLive.steps as Record<string, unknown>[]) : []
+  const stepCount = typeof agyLive.stepCount === 'number' ? agyLive.stepCount : steps.length
+  const usage = record(agyLive.usage) ? agyLive.usage : undefined
+  const ctxTok = formatCompactTok(usage?.contextUsed)
+  const outTok = formatCompactTok(usage?.outputTokens)
+  const running = row.status === 'running'
+  const curAct = typeof agyLive.currentActivity === 'string' ? agyLive.currentActivity : ''
+  const summaryParts: string[] = []
+  if (stepCount > 0) summaryParts.push(isZh ? `${stepCount} 步` : `${stepCount} steps`)
+  if (running && curAct) summaryParts.push(curAct)
+  if (ctxTok) summaryParts.push(`${ctxTok} tok`)
+  const projectedChildSessionId =
+    typeof agyLive.projectedChildSessionId === 'string' ? agyLive.projectedChildSessionId : undefined
+  const transcriptPath = typeof agyLive.transcriptPath === 'string' ? agyLive.transcriptPath : undefined
+  const shortId = typeof agyLive.childConversationId === 'string' ? agyLive.childConversationId.slice(0, 8) : undefined
+  const chips: string[] = []
+  if (typeof agyLive.typeName === 'string' && agyLive.typeName) chips.push(agyLive.typeName)
+  if (typeof agyLive.model === 'string' && agyLive.model) chips.push(agyLive.model)
+  if (shortId) chips.push(`#${shortId}`)
+  if (typeof agyLive.toolCallCount === 'number' && agyLive.toolCallCount > 0)
+    chips.push(isZh ? `${agyLive.toolCallCount} 次工具` : `${agyLive.toolCallCount} tools`)
+  if (ctxTok) chips.push(isZh ? `上下文 ${ctxTok}` : `ctx ${ctxTok}`)
+  if (outTok) chips.push(isZh ? `输出 ${outTok}` : `out ${outTok}`)
+  const body = h(
+    'div',
+    { className: css.body },
+    h(
+      'div',
+      { className: css.agyCard },
+      chips.length === 0
+        ? null
+        : h(
+            'div',
+            { className: css.agyMeta },
+            ...chips.map((chip, i) => h('span', { key: i, className: css.agyChip }, chip)),
+            typeof agyLive.startedAt === 'number'
+              ? h(
+                  'span',
+                  { className: css.agyChip },
+                  h(AgyLiveElapsed, {
+                    startedAt: agyLive.startedAt,
+                    completedAt: agyLive.completedAt,
+                    updatedAt: agyLive.updatedAt,
+                    running,
+                  }),
+                )
+              : null,
+          ),
+      steps.length === 0
+        ? h('div', { className: css.externalLabel }, curAct || (isZh ? '等待子代理输出…' : 'Waiting for subagent steps…'))
+        : h(
+            'div',
+            { className: css.externalSection },
+            h(
+              'span',
+              { className: css.externalLabel },
+              isZh
+                ? `执行轨迹（最近 ${steps.length} / 共 ${stepCount} 步）`
+                : `Execution timeline (last ${steps.length} / ${stepCount} steps)`,
+            ),
+            h(
+              'ul',
+              { className: css.agySteps },
+              ...steps.map((s, idx) =>
+                h(
+                  'li',
+                  { key: `${String(s.step ?? idx)}:${idx}`, className: css.agyStep },
+                  h(StateDot, {
+                    state: dotState(
+                      s.status === 'failed' ? 'failed' : s.status === 'running' ? 'running' : 'completed',
+                    ),
+                  }),
+                  h(
+                    'span',
+                    { className: css.agyStepMeta },
+                    `#${String(s.step ?? idx)}${typeof s.at === 'string' && s.at ? ` ${s.at}` : ''}`,
+                  ),
+                  h(
+                    'span',
+                    { className: css.agyStepBody },
+                    typeof s.label === 'string' ? s.label : '',
+                    typeof s.thought === 'string' && s.thought
+                      ? h('span', { className: css.agyThought }, s.thought)
+                      : null,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      typeof agyLive.resultPreview === 'string' && agyLive.resultPreview.length > 0
+        ? h(
+            'div',
+            { className: css.externalSection },
+            h('span', { className: css.externalLabel }, t('subagent.result')),
+            h('p', { className: css.agyText }, agyLive.resultPreview),
+          )
+        : null,
+      typeof agyLive.taskPreview === 'string' && agyLive.taskPreview.length > 0
+        ? h(
+            'div',
+            { className: css.externalSection },
+            h('span', { className: css.externalLabel }, t('subagent.task')),
+            h('p', { className: css.agyText }, agyLive.taskPreview),
+          )
+        : null,
+      (projectedChildSessionId !== undefined && onOpenProjectedChild !== undefined) ||
+        (transcriptPath !== undefined && openFile !== undefined)
+        ? h(
+            'div',
+            { className: css.agyActions },
+            projectedChildSessionId === undefined || onOpenProjectedChild === undefined
+              ? null
+              : h(
+                  Button,
+                  {
+                    variant: 'outline',
+                    size: 'sm',
+                    onClick: () => {
+                      onOpenProjectedChild(row.ownerDshSessionId, projectedChildSessionId)
+                    },
+                  },
+                  t('subagent.openRecord'),
+                ),
+            transcriptPath === undefined || openFile === undefined
+              ? null
+              : h(
+                  Button,
+                  {
+                    variant: 'outline',
+                    size: 'sm',
+                    onClick: () => {
+                      openFile(transcriptPath)
+                    },
+                  },
+                  isZh ? '查看完整日志' : 'Open transcript',
+                ),
+          )
+        : null,
+    ),
+  )
+  return h(
+    'div',
+    { 'data-agy-subagent-id': row.activityId },
+    h(
+      DisclosureRow,
+      {
+        className: css.row,
+        rowClassName: css.rowSummary,
+        titleClassName: css.presentation,
+        icon: h(StateDot, { state: dotState(row.status) }),
+        title,
+        open,
+        expandable: true,
+        expandOnRowClick: true,
+        keepContentWhenOpen: true,
+        onToggle,
+        collapsedContent: h(
+          'span',
+          { className: `${css.status} ${css.agyLiveHint}` },
+          h('span', { className: css.separator, 'aria-hidden': true }),
+          summaryParts.length > 0 ? `${summaryParts.join(' · ')} · ` : '',
+          typeof agyLive.startedAt === 'number'
+            ? h(
+                Fragment,
+                null,
+                h(AgyLiveElapsed, {
+                  startedAt: agyLive.startedAt,
+                  completedAt: agyLive.completedAt,
+                  updatedAt: agyLive.updatedAt,
+                  running,
+                }),
+                ' · ',
+              )
+            : null,
+          statusLabel(row.status, t),
+        ),
+      },
+      body,
+    ),
+  )
+}
+
 /** Compact summary with explicitly read-only, sidecar-redacted details. */
 export function activityRowElement({
   row,
   t,
+  openFile,
   onOpenProjectedChild,
   jsonStringWrapping,
   open = false,
@@ -455,12 +719,23 @@ export function activityRowElement({
 }: {
   readonly row: AcpActivityView
   readonly t: ActivityNodeProps['t']
+  readonly openFile?: ActivityNodeProps['openFile']
   readonly onOpenProjectedChild?: (parentSessionId: string, childSessionId: string) => void
   readonly jsonStringWrapping?: AcpJsonStringWrapping
   readonly open?: boolean
   readonly onToggle?: () => void
 }): ReactNode {
   const detail = detailValue(row)
+  if (row.kind === 'delegated' && record(detail) && detail.kind === 'agy-subagent-live')
+    return agyLiveRowElement({
+      row,
+      agyLive: detail,
+      t,
+      ...(openFile === undefined ? {} : { openFile }),
+      ...(onOpenProjectedChild === undefined ? {} : { onOpenProjectedChild }),
+      open,
+      onToggle,
+    })
   const external = record(detail) && detail.kind === 'dsh-acp-external-subagent' ? detail : undefined
   const projectedChildSessionId =
     record(detail) && typeof detail.projectedChildSessionId === 'string' ? detail.projectedChildSessionId : undefined

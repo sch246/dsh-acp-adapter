@@ -49,7 +49,15 @@ import { AcpOutcomeToast } from './ui/AcpOutcomeToast.ts'
 import { AcpRecoveryDock } from './ui/AcpRecoveryDock.ts'
 import { AcpNativeForkRecovery } from './ui/AcpNativeForkRecovery.ts'
 import { AccountPlanControl } from './ui/AccountPlanControl.ts'
-import { AcpAgentControl, isNativePermissionSeat } from './ui/AcpAgentControl.ts'
+import {
+  AcpAgentControl,
+  acpSessionProviderMap,
+  isNativePermissionSeat,
+  rankAcpCommands,
+  resolveAcpSessionCommands,
+  setAcpSessionCommands,
+  subscribeAcpSessionCommands,
+} from './ui/AcpAgentControl.ts'
 import {
   AcpExternalSubagentComposer,
   followExternalSubagentRecords,
@@ -166,6 +174,52 @@ async function registerUi(ctx: ClientContext): Promise<void> {
       mode: 'one-shot',
     })
   }
+  ctx.effect(
+    () =>
+      ctx.on(
+        'chat/open-workspace-file' as never,
+        ((request: { readonly path?: unknown; readonly sessionId?: string }, next: () => unknown) => {
+          if (typeof request?.path !== 'string' || !request.path.startsWith('conversation://')) return next()
+          const convId = request.path.slice('conversation://'.length).replace(/^\/+|\/+$/g, '').toLowerCase()
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(convId)) return next()
+          void (async () => {
+            const resolveOnce = async () => {
+              try {
+                const res = await (
+                  acpRemote as unknown as {
+                    resolveVendorSubagent(
+                      sessionId: string | undefined,
+                      convId: string,
+                    ): Promise<{ ok: true; value: { parentSessionId: string; childSessionId: string; mode: string } | null } | { ok: false }>
+                  }
+                ).resolveVendorSubagent(request.sessionId, convId)
+                return res?.ok ? res.value : null
+              } catch {
+                return null
+              }
+            }
+            let address = await resolveOnce()
+            if (address == null) {
+              await new Promise((r) => setTimeout(r, 500))
+              address = await resolveOnce()
+            }
+            if (
+              address != null &&
+              typeof address.childSessionId === 'string' &&
+              typeof address.parentSessionId === 'string'
+            ) {
+              openSubagentAside(ctx.sidebarRight, {
+                parentSessionId: address.parentSessionId as SessionId,
+                childSessionId: address.childSessionId as SessionId,
+                mode: address.mode === 'continuable' ? 'continuable' : 'one-shot',
+              })
+            }
+          })()
+        }) as never,
+        true,
+      ),
+    'dsh-acp: open conversation:// native subagent links',
+  )
   const settingsScope = ctx.configForms.get<AcpSettings>(ACP_SETTINGS_NS)
   const managedRoutes = new ManagedAcpRouteCatalog(async () => {
     const result = await acpRemote.ownedProviderRoutes()
@@ -781,6 +835,68 @@ async function registerUi(ctx: ClientContext): Promise<void> {
       AcpAgentControl,
     ),
   )
+  ctx.inject(['inputTriggers'] as never, (triggerCtx) => {
+    const inputTriggers = triggerCtx.get('inputTriggers') as
+      | {
+          registerSource(source: unknown): () => void
+        }
+      | undefined
+    if (!inputTriggers) return
+    const acpSlashSource = {
+      trigger: '/',
+      name: 'acp-commands',
+      order: -1,
+      showGroupTitle: false,
+      async candidates(
+        session: { readonly sessionId: string },
+        { query, position, signal }: { readonly query: string; readonly position: string; readonly signal: AbortSignal },
+      ) {
+        if (position !== 'leading') return []
+        if (acpSessionProviderMap.get(session.sessionId) === null) return []
+        let list = resolveAcpSessionCommands(session.sessionId)
+        if (!list || list.length === 0) {
+          try {
+            const result = await acpRemote.agentSessionSnapshot(session.sessionId)
+            if (
+              result?.ok &&
+              Array.isArray(result.value?.availableCommands) &&
+              result.value.availableCommands.length > 0
+            ) {
+              const snapProvider =
+                typeof result.value.profileId === 'string'
+                  ? `acp-${result.value.profileId}`
+                  : acpSessionProviderMap.get(session.sessionId)
+              setAcpSessionCommands(session.sessionId, result.value.availableCommands, snapProvider)
+              list = resolveAcpSessionCommands(session.sessionId)
+            }
+          } catch {}
+        }
+        if (signal.aborted || !list || list.length === 0) return []
+        const section = ctx.locale.resolveText({
+          en: 'ACP Commands',
+          zh: 'ACP 命令',
+        })
+        return rankAcpCommands(list, query).map((cmd) => ({
+          name: cmd.name,
+          ...(cmd.description ? { description: cmd.description } : {}),
+          ...(cmd.inputHint ? { hint: cmd.inputHint } : {}),
+          section,
+        }))
+      },
+      lexicon(session: { readonly sessionId: string }) {
+        if (acpSessionProviderMap.get(session.sessionId) === null) return undefined
+        const list = resolveAcpSessionCommands(session.sessionId)
+        return list && list.length > 0 ? list.map((cmd) => cmd.name) : undefined
+      },
+      subscribeLexicon(session: { readonly sessionId: string }, listener: () => void) {
+        return subscribeAcpSessionCommands(session.sessionId, listener)
+      },
+      onPick({ candidate }: { readonly candidate: { readonly name: string } }) {
+        return { text: `/${candidate.name} ` }
+      },
+    }
+    triggerCtx.effect(() => inputTriggers.registerSource(acpSlashSource), 'dsh-acp: slash command autocomplete')
+  })
 }
 
 /** Mount the generated namespace before starting the fiber that consumes it. */

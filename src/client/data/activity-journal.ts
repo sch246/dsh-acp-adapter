@@ -50,6 +50,10 @@ export class AcpActivityJournalStore {
     return rows === undefined ? [] : [...rows.values()].sort((left, right) => left.activitySeq - right.activitySeq)
   }
 
+  allValues(): readonly AcpActivityView[] {
+    return [...this.rows.values()].sort((left, right) => left.activitySeq - right.activitySeq)
+  }
+
   private anchorKey(ownerDshSessionId: string, promptAnchorMessageId: string): string {
     return `${ownerDshSessionId}\u0000${promptAnchorMessageId}`
   }
@@ -170,6 +174,7 @@ class AcpActivityRemoteJournal extends RemoteJournalStream<ActivityWindowPage, A
 }
 
 type HubEntry = {
+  readonly sessionId: string
   readonly store: AcpActivityJournalStore
   readonly listenersByAnchor: Map<string, Set<() => void>>
   journal?: AcpActivityRemoteJournal
@@ -230,12 +235,35 @@ function waitForRetry(entry: HubEntry, delay: number): Promise<boolean> {
 /** One live ACP journal per DSH session. Nodes only subscribe to projections. */
 export class AcpActivityJournalHub {
   private readonly entries = new Map<string, HubEntry>()
+  private readonly sessionListeners = new Map<string, Set<() => void>>()
 
   constructor(
     private readonly remote: AcpRemoteLike,
     /** Root `ctx.remote`, not the mounted dshAcp namespace. */
     private readonly streamFactory: RemoteStreamFactory,
   ) {}
+
+  observeSession(sessionId: string, listener: () => void): () => void {
+    if (!sessionId) return () => {}
+    const set = this.sessionListeners.get(sessionId) ?? new Set<() => void>()
+    set.add(listener)
+    this.sessionListeners.set(sessionId, set)
+    return () => {
+      set.delete(listener)
+      if (set.size === 0) this.sessionListeners.delete(sessionId)
+    }
+  }
+
+  sessionSnapshot(sessionId: string): readonly AcpActivityView[] {
+    const entry = this.entries.get(sessionId)
+    if (entry === undefined) return []
+    return entry.store.allValues()
+  }
+
+  private notifySession(sessionId: string): void {
+    const listeners = this.sessionListeners.get(sessionId)
+    if (listeners !== undefined) for (const listener of listeners) listener()
+  }
 
   /** In-flight deduplication only; full details live with the expanded component. */
   private readonly detailRequests = new Map<string, Promise<AcpActivityView>>()
@@ -339,6 +367,7 @@ export class AcpActivityJournalHub {
           this.entries.delete(sessionId)
           entry!.cancelRetry?.()
           void entry!.journal?.dispose()
+          this.notifySession(sessionId)
         }
       },
     }
@@ -348,6 +377,7 @@ export class AcpActivityJournalHub {
     const store = new AcpActivityJournalStore()
     const listenersByAnchor = new Map<string, Set<() => void>>()
     const entry: HubEntry = {
+      sessionId,
       store,
       listenersByAnchor,
       refs: 0,
@@ -491,10 +521,12 @@ export class AcpActivityJournalHub {
       const listeners = entry.listenersByAnchor.get(key)
       if (listeners !== undefined) for (const listener of listeners) listener()
     }
+    this.notifySession(entry.sessionId)
   }
 
   private notifyAll(entry: HubEntry): void {
     for (const listeners of entry.listenersByAnchor.values()) for (const notify of listeners) notify()
+    this.notifySession(entry.sessionId)
   }
 
   private anchorKey(ownerDshSessionId: string, promptAnchorMessageId: string): string {

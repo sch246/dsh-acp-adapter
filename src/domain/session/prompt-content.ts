@@ -149,19 +149,23 @@ export function validImageLimits(limits: ImageAttachmentLimits): boolean {
 interface PromptContentOptions {
   /** ACP has no system role. Supply the host's current instructions as
    * explicitly labelled request context, including an empty replacement. */
-  readonly system?: string
+  readonly system?: string | undefined
   /** Current DSH-owned model context snapshots, already source-allow-listed. */
-  readonly modelContextSnapshots?: readonly ModelContextSnapshot[]
+  readonly modelContextSnapshots?: readonly ModelContextSnapshot[] | undefined
   /** Effective frozen request history, supplied only for an explicit blank rebind. */
-  readonly reboundAgentInstructions?: readonly RequestMessage[]
+  readonly reboundAgentInstructions?: readonly RequestMessage[] | undefined
   /** Effective frozen request history, supplied only when starting an Agent session over undelivered conversation. */
-  readonly undeliveredHistory?: readonly RequestMessage[]
+  readonly undeliveredHistory?: readonly RequestMessage[] | undefined
   /** Route exposed by the final tool presentation for this model request. */
-  readonly skillRoute?: SkillRoute
+  readonly skillRoute?: SkillRoute | undefined
   /** Whether the current Agent scope has the Skill tool used by either route. */
-  readonly skillCatalogAvailable?: boolean
+  readonly skillCatalogAvailable?: boolean | undefined
+  /** Whether to bypass DSH system/context/skill prefixes for minimal ACP or slash commands. */
+  readonly purePassThrough?: boolean | undefined
+  /** Known ACP slash commands for this session/provider. */
+  readonly availableCommands?: readonly { readonly name?: unknown }[] | undefined
   readonly imageEnabled: boolean
-  readonly attachments?: Pick<AttachmentStore, 'readImage' | 'imageLimits'>
+  readonly attachments?: Pick<AttachmentStore, 'readImage' | 'imageLimits'> | undefined
   readonly signal: AbortSignal
 }
 
@@ -172,6 +176,55 @@ export async function toAcpPrompt(
   return (await prepareAcpPrompt(messages, options)).content
 }
 
+function isSyntheticContextMessage(message: UserMessage): boolean {
+  const kind = (message.source as { readonly kind?: unknown } | undefined)?.kind
+  return (
+    kind === 'runtime-context' ||
+    kind === 'skill-catalog' ||
+    kind === 'agent-instructions' ||
+    kind === 'time-context'
+  )
+}
+
+const FALLBACK_ACP_SLASH_COMMANDS = new Set([
+  'compact',
+  'plan',
+  'goal',
+  'schedule',
+  'browser',
+  'grill-me',
+  'teamwork',
+  'learn',
+  'boost',
+  'clear',
+  'usage',
+])
+
+function detectAcpSlashCommand(
+  messages: readonly UserMessage[],
+  availableCommands: readonly { readonly name?: unknown }[] | undefined,
+): string | undefined {
+  const userMessages = messages.filter((message) => !isSyntheticContextMessage(message))
+  if (userMessages.length === 0) return undefined
+  const first = userMessages[0]!
+  if (first.role !== 'user' || (first.source as { readonly kind?: unknown } | undefined)?.kind !== 'user')
+    return undefined
+  const firstTextBlock = first.content.find(
+    (block): block is { type: 'text'; text: string } => block.type === 'text' && typeof block.text === 'string',
+  )
+  if (firstTextBlock === undefined) return undefined
+  const match = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\s|$)/.exec(firstTextBlock.text.trimStart())
+  if (match === null) return undefined
+  const cmd = match[1]!.toLowerCase()
+  if (Array.isArray(availableCommands) && availableCommands.length > 0) {
+    const known = availableCommands.some(
+      (entry) => typeof entry?.name === 'string' && entry.name.trim().replace(/^\/+/, '').toLowerCase() === cmd,
+    )
+    if (known) return match[1]
+  }
+  return FALLBACK_ACP_SLASH_COMMANDS.has(cmd) ? match[1] : undefined
+}
+
 /**
  * Validate all admitted messages before session setup. The runtime decides
  * whether this generated projection needs sending on the final connection.
@@ -179,15 +232,29 @@ export async function toAcpPrompt(
 export async function prepareAcpPrompt(
   messages: readonly UserMessage[],
   options: PromptContentOptions,
-): Promise<{ content: acp.ContentBlock[]; projection?: AcpPromptProjection }> {
-  const skillRoute = options.skillRoute ?? 'direct'
-  const snapshots = options.modelContextSnapshots ?? []
+): Promise<{ content: acp.ContentBlock[]; projection?: AcpPromptProjection; slashCommand?: string }> {
+  const slashCommand = detectAcpSlashCommand(messages, options.availableCommands)
+  const purePassThrough = options.purePassThrough === true || slashCommand !== undefined
+  const skillRoute = purePassThrough ? 'disabled' : (options.skillRoute ?? 'direct')
+  const snapshots = purePassThrough ? [] : (options.modelContextSnapshots ?? [])
   const skillCatalogAvailable =
-    options.skillCatalogAvailable ?? snapshots.some((snapshot) => snapshot.source === 'skill-catalog')
+    !purePassThrough &&
+    (options.skillCatalogAvailable ?? snapshots.some((snapshot) => snapshot.source === 'skill-catalog'))
   const skillCatalogReferenced =
-    messages.some(isSkillCatalogMessage) || snapshots.some((snapshot) => snapshot.source === 'skill-catalog')
+    !purePassThrough &&
+    (messages.some(isSkillCatalogMessage) || snapshots.some((snapshot) => snapshot.source === 'skill-catalog'))
   const canDeliverSkillCatalog = skillCatalogAvailable && skillRoute !== 'disabled'
-  const admittedMessages = messages.filter((message) => !isSkillCatalogMessage(message) || canDeliverSkillCatalog)
+  const admittedMessages = messages.filter((message) => {
+    if (slashCommand !== undefined) {
+      return !isSyntheticContextMessage(message)
+    }
+    if (purePassThrough) {
+      const kind = (message.source as { readonly kind?: unknown } | undefined)?.kind
+      if (kind === 'runtime-context' || kind === 'skill-catalog' || kind === 'agent-instructions') return false
+      return true
+    }
+    return !isSkillCatalogMessage(message) || canDeliverSkillCatalog
+  })
   const images: { readonly ref: ImageAttachmentRef }[] = []
   for (const message of admittedMessages) {
     for (const block of message.content) {
@@ -307,11 +374,14 @@ export async function prepareAcpPrompt(
       'dsh-acp: the claimed message(s) carry no supported content; nothing to send to the ACP agent',
     )
   }
-  if (options.undeliveredHistory !== undefined) {
+  if (slashCommand !== undefined && blocks.length === 1 && blocks[0]!.type === 'text') {
+    blocks[0] = { type: 'text', text: blocks[0]!.text.trim() }
+  }
+  if (slashCommand === undefined && options.undeliveredHistory !== undefined) {
     const history = undeliveredHistoryText(admittedMessages, options.undeliveredHistory)
     if (history !== undefined) blocks.unshift({ type: 'text', text: generatedContextBlock(history) })
   }
-  if (options.reboundAgentInstructions !== undefined) {
+  if (!purePassThrough && options.reboundAgentInstructions !== undefined) {
     const instructions = reboundAgentInstructions(admittedMessages, options.reboundAgentInstructions)
     const instructionBlocks: acp.ContentBlock[] = []
     for (const message of instructions) {
@@ -323,7 +393,7 @@ export async function prepareAcpPrompt(
     }
     blocks.unshift(...instructionBlocks)
   }
-  if (options.system !== undefined) {
+  if (!purePassThrough && options.system !== undefined) {
     blocks.unshift({
       type: 'text',
       text: generatedContextBlock(
@@ -334,7 +404,7 @@ export async function prepareAcpPrompt(
     })
   }
   const admittedBlockCount = blocks.length
-  if (options.modelContextSnapshots !== undefined) {
+  if (!purePassThrough && options.modelContextSnapshots !== undefined) {
     const currentIds = new Set(admittedMessages.map((message) => String(message.id)))
     const snapshotsByKind = new Map(
       snapshots
@@ -364,11 +434,12 @@ export async function prepareAcpPrompt(
       ),
     })
   }
-  if (skillCatalogReferenced && !canDeliverSkillCatalog) {
+  if (!purePassThrough && skillCatalogReferenced && !canDeliverSkillCatalog) {
     const notice = skillRoute === 'disabled' ? DISABLED_SKILL_ROUTE_NOTICE : UNAVAILABLE_SKILL_CATALOG_NOTICE
     blocks.unshift({ type: 'text', text: generatedContextBlock(notice) })
   }
-  if (options.modelContextSnapshots === undefined) return { content: blocks }
+  if (purePassThrough || options.modelContextSnapshots === undefined)
+    return { content: blocks, ...(slashCommand === undefined ? {} : { slashCommand }) }
   // Stable across replacement message IDs. Include route availability because
   // revoking Skill or switching to PTC changes what the Agent may do.
   const key = JSON.stringify([

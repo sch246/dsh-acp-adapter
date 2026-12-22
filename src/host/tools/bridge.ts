@@ -1051,26 +1051,83 @@ export async function createDshToolBridge(
           }
           let result: ToolExecutionResult
           let batch: ToolBatchResult
+          const isAskUserQuestion = definition.name === 'ask_user_question'
+          const paramsObj = definition.parameters as Record<string, unknown> | null | undefined
+          const askDeclaresTimeout =
+            isAskUserQuestion &&
+            typeof paramsObj === 'object' &&
+            paramsObj !== null &&
+            (Object.prototype.hasOwnProperty.call(paramsObj, 'timeout') ||
+              (typeof paramsObj.properties === 'object' &&
+                paramsObj.properties !== null &&
+                Object.prototype.hasOwnProperty.call(paramsObj.properties, 'timeout')))
+          // ACP MCP tool calls do not emit native DSH `tool/call` log events, so the
+          // `userQuestions` projection cannot reopen a timed-out `{ pending: true }` call.
+          // Force blocking `timeout: -1` (when supported by schema) and tolerate transient
+          // browser disconnects (`NO_PROVIDER`) so answers are never lost.
+          const effectiveArgs =
+            askDeclaresTimeout && typeof args === 'object' && args !== null && !Array.isArray(args)
+              ? { ...(args as Record<string, unknown>), timeout: -1 }
+              : args
+          const askReconnectDeadline = isAskUserQuestion ? Date.now() + 3_600_000 : 0
+          const isAskNoProviderResult = (res: ToolExecutionResult | undefined): boolean => {
+            if (res?.isError !== true) return false
+            if (toolErrorInfoCode(res.error) === 'NO_PROVIDER') return true
+            const text = Array.isArray(res.content)
+              ? res.content
+                  .map((b) => (typeof (b as { text?: unknown })?.text === 'string' ? (b as { text: string }).text : ''))
+                  .join('\n')
+              : ''
+            return text.includes('no user-questions answerer accepted the request')
+          }
           try {
-            batch = await agents.withInitiator(agent, () =>
-              tools.execute({
-                calls: [
-                  {
-                    type: 'tool-call',
-                    id: hostCallId as never,
-                    name: definition.name,
-                    arguments: JSON.stringify(args),
-                  },
-                ],
-                agent,
-                ...(callAdmission === undefined ? {} : { toolSet: callAdmission.toolSet }),
-                signal: bodySignal,
-              }),
-            )
-            if (batch.results.length !== 1 || batch.results[0]?.callId !== hostCallId) {
-              throw new ToolBatchExecutionError(new Error('ACP_HOST_TOOL_RESULT_MISMATCH'), batch)
+            for (;;) {
+              batch = await agents.withInitiator(agent, () =>
+                tools.execute({
+                  calls: [
+                    {
+                      type: 'tool-call',
+                      id: hostCallId as never,
+                      name: definition.name,
+                      arguments: JSON.stringify(effectiveArgs),
+                    },
+                  ],
+                  agent,
+                  ...(callAdmission === undefined ? {} : { toolSet: callAdmission.toolSet }),
+                  signal: bodySignal,
+                }),
+              )
+              if (batch.results.length !== 1 || batch.results[0]?.callId !== hostCallId) {
+                throw new ToolBatchExecutionError(new Error('ACP_HOST_TOOL_RESULT_MISMATCH'), batch)
+              }
+              result = batch.results[0].result
+              if (
+                isAskUserQuestion &&
+                !bodySignal.aborted &&
+                isAskNoProviderResult(result) &&
+                Date.now() < askReconnectDeadline
+              ) {
+                const waitMs = Math.min(1_500, Math.max(50, askReconnectDeadline - Date.now()))
+                const continued = await new Promise<boolean>((resolve) => {
+                  if (bodySignal.aborted) {
+                    resolve(false)
+                    return
+                  }
+                  const onAbort = () => {
+                    clearTimeout(timer)
+                    resolve(false)
+                  }
+                  const timer = setTimeout(() => {
+                    bodySignal.removeEventListener('abort', onAbort)
+                    resolve(true)
+                  }, waitMs)
+                  timer.unref?.()
+                  bodySignal.addEventListener('abort', onAbort, { once: true })
+                })
+                if (continued && !bodySignal.aborted) continue
+              }
+              break
             }
-            result = batch.results[0].result
             if (toolErrorInfoCode(result.error) === TOOL_ABORTED_BEFORE_DISPATCH)
               callRecord.abortedBeforeDispatch = true
             if (diagnosticEnabled && diagnosticBase !== undefined) {

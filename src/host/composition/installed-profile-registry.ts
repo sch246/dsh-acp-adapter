@@ -48,6 +48,10 @@ import { createNativeForkRegistrar } from './native-fork.ts'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { installExternalChildCatalog } from '../subagent/catalog-publication.ts'
 import { ExternalSubagentProjector } from '../subagent/external-projector.ts'
+import {
+  AntigravityLiveSubagentWriter,
+  type AntigravityLiveSubagentWriterDeps,
+} from '../subagent/antigravity-live-writer.ts'
 import type { AcpRecoveryView } from '../../contract/remote.ts'
 import type { AcpRecoveryState } from '../../persistence/sidecar.ts'
 
@@ -309,9 +313,14 @@ export async function installInstalledProfileRegistry(
   const sessionStore =
     typeof holder.get === 'function'
       ? (holder.get('sessions') as
-          { get(id: string): Session | undefined; flush(session: Session): Promise<boolean> } | undefined)
+          | ({
+              get(id: string): Session | undefined
+              flush(session: Session): Promise<boolean>
+            } & AntigravityLiveSubagentWriterDeps['sessions'])
+          | undefined)
       : undefined
   let externalSubagentProjector: ExternalSubagentProjector | undefined
+  let antigravityLiveWriter: AntigravityLiveSubagentWriter | undefined
   const projectionOwners = new Set<ExternalSubagentProjector>()
   const persistenceFiber =
     sidecar === undefined
@@ -329,17 +338,34 @@ export async function installInstalledProfileRegistry(
                     publishChild = installExternalChildCatalog(catalogCtx, sessionStore)
                   },
                 })
-          const projector = new ExternalSubagentProjector(
-            persistence,
-            sidecar,
+          const publishChildSafe =
             catalog === undefined
               ? undefined
-              : async (header, label) => {
+              : async (header: Parameters<NonNullable<typeof publishChild>>[0], label: string) => {
                   await catalog.await()
                   if (publishChild === undefined) throw new Error('ACP_SUBAGENT_CATALOG_UNAVAILABLE')
                   await publishChild(header, label)
-                },
-          )
+                }
+          const projector = new ExternalSubagentProjector(persistence, sidecar, publishChildSafe)
+          const agyLiveWriter =
+            sessionStore === undefined
+              ? undefined
+              : new AntigravityLiveSubagentWriter({
+                  ctx: childCtx,
+                  sidecar,
+                  persistence,
+                  sessions: sessionStore,
+                  publishChild: publishChildSafe,
+                  log,
+                  onPeerMessageSent: (targetVendorId, parentDshSessionId) => {
+                    for (const adapter of profileAdapters.values()) {
+                      void adapter.antigravitySubagents
+                        ?.wakePeerOrChild?.(targetVendorId, parentDshSessionId)
+                        .catch(() => undefined)
+                    }
+                  },
+                })
+          antigravityLiveWriter = agyLiveWriter
           projectionOwners.add(projector)
           externalSubagentProjector = projector
           void projector
@@ -361,10 +387,19 @@ export async function installInstalledProfileRegistry(
                 { operation: 'subagent-projection-repair', result: 'error' },
               )
             })
+            .finally(() => {
+              // Hydrate persisted & historical Antigravity subagents and main-session sync right after repair finishes
+              for (const adapter of profileAdapters.values()) {
+                void adapter.antigravitySubagents?.bootstrapFromSidecar?.().catch(() => undefined)
+                void adapter.antigravityMainSync?.bootstrapFromSidecar?.().catch(() => undefined)
+              }
+            })
           childCtx.effect(function* () {
             // Keep the exact catalog fiber registered while accepted transactions finish.
             if (catalog !== undefined) yield catalog.dispose
             yield childCtx.effect(() => async () => {
+              if (antigravityLiveWriter === agyLiveWriter) antigravityLiveWriter = undefined
+              await agyLiveWriter?.close().catch(() => undefined)
               if (externalSubagentProjector === projector) externalSubagentProjector = undefined
               await projector.close()
               projectionOwners.delete(projector)
@@ -549,6 +584,7 @@ export async function installInstalledProfileRegistry(
     ctx.effect(() => () => retryLifetime.abort())
     new AcpRemoteService(ctx, {
       createdSessions: (source) => sidecar.independentSessions?.list(source) ?? [],
+      resolveVendorSubagent: (vendorChildId) => sidecar.getLiveSubagentChildByVendorId(vendorChildId),
       selectBlankSessionModel: (id, target, authorize) => pickerDefault.selectBlank(id, target, authorize),
       restoreHandoffSource: (id, source, target, authorize) => pickerDefault.restore(id, source, target, authorize),
       handoff: (sessionId, command, authorize, principal) =>
@@ -806,8 +842,14 @@ export async function installInstalledProfileRegistry(
             (sessionId) => resolveQwenTaskJobs(ctx, sessionId),
             continuity,
             namedSteps,
+            () => antigravityLiveWriter,
+            () => sessionStore,
           )
           profileAdapters.set(id, routeAdapter)
+          if (antigravityLiveWriter !== undefined) {
+            void routeAdapter.antigravitySubagents?.bootstrapFromSidecar?.().catch(() => undefined)
+            void routeAdapter.antigravityMainSync?.bootstrapFromSidecar?.().catch(() => undefined)
+          }
           created.push(id)
         }
         const route = acpRouteId(id)

@@ -74,10 +74,10 @@ describe('Agent account reads', () => {
     for (const platform of ['win32', 'linux', 'darwin']) {
       const terminal = platform === 'darwin' ? {} : { spawnTerminal }
       const profile = { ...agy, command: 'agy' }
+      // `agy usage --json` CLI probe is supported across platforms even without PTY; without a mocked spawn it reports unavailable.
       expect(await service(new Map([['custom', profile]]), terminal, platform).read('custom', true)).toMatchObject({
-        status: 'unsupported',
+        status: 'unavailable',
         provider: 'antigravity',
-        checkedAt: null,
       })
     }
     expect(spawnTerminal).not.toHaveBeenCalled()
@@ -228,7 +228,8 @@ describe('Agent account reads', () => {
     expect(spawn).toHaveBeenCalledTimes(1)
     const refresh = reader.read('id', true)
     next.stdout.end('Logged in (cached)')
-    expect(await refresh).toMatchObject({ status: 'unavailable', plan: null })
+    // Stale-while-revalidate returns the previous ready snapshot immediately while refreshing in the background.
+    expect(await refresh).toMatchObject({ status: 'ready', plan: 'Enterprise' })
     profiles.set('id', { ...devin, env: { XDG_DATA_HOME: '/another' } })
     const again = reader.read('id', false)
     profiles.delete('id')

@@ -11,7 +11,7 @@ export function isAcpSessionModelSwitch(
 ): boolean {
   const ordinary = preset === 'standard' || preset === 'cordis' || preset === 'ptc' || preset === 'minimal'
   return (
-    (preset === 'acp-adapter' || (ordinary && canSwitchSessionModel)) &&
+    (preset === 'acp-adapter' || preset === 'acp-minimal' || (ordinary && canSwitchSessionModel)) &&
     previous != null &&
     previous.provider === next.provider &&
     previous.model !== next.model &&

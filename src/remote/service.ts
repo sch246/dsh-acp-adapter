@@ -104,6 +104,7 @@ import type {
   AcpAgentSessionOptionWrite,
   AcpOwnedRoutesView,
   AcpProjectedSubagentsView,
+  AcpVendorSubagentAddress,
 } from '../contract/remote.ts'
 
 /** `<command> --version` 尽力而为的短超时（毫秒）。 */
@@ -281,6 +282,7 @@ export interface AcpRecoveryAdapterLike {
 export interface AcpAgentSessionControlLike {
   subscribeDiscoveryChanges?(listener: () => void): () => void
   firstTurnControls?(sessionId: string): AcpAgentSessionSnapshotView | undefined
+  availableCommandsOnlySnapshot?(sessionId: string): AcpAgentSessionSnapshotView | undefined
   setFirstTurnOption?(
     sessionId: string,
     choice: AcpAgentSessionOptionWrite | null,
@@ -299,6 +301,14 @@ export interface AcpAgentSessionControlLike {
 
 export interface AcpRemoteServiceDeps {
   createdSessions?: (source: string) => readonly AcpCreatedAgentSession[]
+  resolveVendorSubagent?: (vendorChildId: string) =>
+    | {
+        readonly parentDshSessionId: string
+        readonly dshChildSessionId: string
+        readonly mode?: string
+        readonly label: string
+      }
+    | undefined
   selectBlankSessionModel?: (id: string, target: AcpHandoffTarget, authorize: () => void) => Promise<void>
   restoreHandoffSource?: (
     id: string,
@@ -580,6 +590,7 @@ interface ResolvedDeps {
  */
 export class AcpRemoteService extends TypertRemoteService {
   private readonly createdSessions: AcpRemoteServiceDeps['createdSessions']
+  private readonly resolveVendorSubagentFn: AcpRemoteServiceDeps['resolveVendorSubagent']
   private readonly accounts: AccountUsageService
   private readonly resolved: ResolvedDeps
   private readonly recoveryOperations = new Set<string>()
@@ -589,6 +600,7 @@ export class AcpRemoteService extends TypertRemoteService {
     // seam 解析产物只驱动缺省实现；显式注入的 deps 原样优先（测试全注入假实现）。
     const subprocess = deps.subprocess ?? { ok: false as const, message: ACP_SUBPROCESS_UNAVAILABLE_MESSAGE }
     this.createdSessions = deps.createdSessions
+    this.resolveVendorSubagentFn = deps.resolveVendorSubagent
     this.accounts = new AccountUsageService(
       subprocess,
       () => deps.registry.agents(),
@@ -1429,9 +1441,15 @@ export class AcpRemoteService extends TypertRemoteService {
           typeof target !== 'string' && (!provider || provider === target.provider)
             ? resolver(target.provider)?.firstTurnControls?.(sessionId)
             : undefined
+        const commandsOnly =
+          preview === undefined && adapter === undefined && typeof target !== 'string'
+            ? resolver(target.provider)?.availableCommandsOnlySnapshot?.(sessionId)
+            : undefined
         const snapshot =
           preview ??
-          (adapter === undefined ? null : await preserveAcpFailure(() => adapter.agentSessionSnapshot(sessionId)))
+          (adapter === undefined
+            ? (commandsOnly ?? null)
+            : await preserveAcpFailure(() => adapter.agentSessionSnapshot(sessionId)))
         if (signal.aborted) break
         const key = JSON.stringify(snapshot)
         if (key === previous) continue
@@ -1666,6 +1684,38 @@ export class AcpRemoteService extends TypertRemoteService {
     validateActivitySessionId(source)
     if (!this.callerCanReadSession(source)) return []
     return (this.createdSessions?.(source) ?? []).filter((row) => this.callerCanReadSession(row.sessionId))
+  }
+
+  /** Resolve a vendor subagent conversation UUID (e.g. conversation://<id>) into an authorized DSH subagent address. */
+  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
+  async resolveVendorSubagent(sessionId: string, vendorChildId: string): Promise<AcpVendorSubagentAddress | null> {
+    validateActivitySessionId(sessionId)
+    if (
+      typeof vendorChildId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorChildId)
+    )
+      return null
+    if (!this.callerCanReadSession(sessionId)) return null
+    const rec = this.resolveVendorSubagentFn?.(vendorChildId.toLowerCase())
+    if (!rec) return null
+    if (!this.callerCanReadSession(rec.parentDshSessionId) || !this.callerCanReadSession(rec.dshChildSessionId))
+      return null
+    // Ensure requested session is within the same subagent tree (direct parent, self, or sibling under same parent)
+    const sameTree =
+      sessionId === rec.parentDshSessionId ||
+      sessionId === rec.dshChildSessionId ||
+      this.resolveVendorSubagentFn?.(sessionId)?.parentDshSessionId === rec.parentDshSessionId
+    if (!sameTree) {
+      // Also allow sibling DSH child session sharing the same parent
+      const liveSession = this.ctx.get('sessions', false)?.get?.(SessionId(sessionId))
+      if (liveSession?.header?.parentSession !== rec.parentDshSessionId) return null
+    }
+    return {
+      parentSessionId: rec.parentDshSessionId,
+      childSessionId: rec.dshChildSessionId,
+      mode: rec.mode === 'continuable' ? 'continuable' : 'one-shot',
+      label: rec.label,
+    }
   }
 
   /**

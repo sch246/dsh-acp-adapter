@@ -399,6 +399,8 @@ export interface AcpNativeElicitationDeps {
   readonly approveDelegatedOnce?: (signal?: AbortSignal) => Promise<boolean>
   readonly log?: (message: string) => void
   readonly onUnavailable?: (issue: AcpNativeQuestionUnavailable) => void | Promise<void>
+  readonly reconnectWaitMs?: number
+  readonly reconnectPollMs?: number
 }
 
 /** DSH returns labels, so every displayed choice must map unambiguously to its wire value. */
@@ -411,6 +413,35 @@ function displayOptions(options: NonNullable<AcpElicitationFieldView['options']>
   // entire set in that rare case rather than guessing which value was chosen.
   if (new Set(labels).size !== labels.length) labels = labels.map((label, index) => `${index + 1}. ${label}`)
   return options.map((option, index) => ({ ...option, label: labels[index]! }))
+}
+
+function isNoProviderError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const code = (error as { code?: unknown }).code
+  if (code === 'NO_PROVIDER') return true
+  const msg =
+    error instanceof Error
+      ? error.message
+      : typeof (error as { message?: unknown }).message === 'string'
+        ? ((error as { message: string }).message)
+        : ''
+  return msg.includes('no user-questions answerer accepted the request')
+}
+
+function waitRetryDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /**
@@ -432,9 +463,38 @@ export function createAcpNativeElicitationHandler(
     const scopeTitles: Record<string, string> = zh
       ? { once: '仅允许一次', session: '在本次会话中允许', always: '始终允许，不再询问' }
       : { once: 'Allow once', session: 'Allow for this session', always: "Always allow, don't ask again" }
-    const presented = deps.openCodeQuestion
-      ? schema.fields.filter((field) => !field.name.endsWith('_custom'))
-      : schema.fields
+    // Fold companion free-text fields (`<name>_custom` for OpenCode, `<name>_other` for
+    // Antigravity ask_question) into the main question card so custom input works natively
+    // instead of silently cancelling as User Skipped.
+    const fieldByName = new Map(schema.fields.map((field) => [field.name, field]))
+    const customCompanionByField = new Map<string, string>()
+    const hiddenCompanions = new Set<string>()
+    const isCodexMcpApproval = params._meta?.codex_approval_kind === 'mcp_tool_call'
+    if (deps.openCodeQuestion) {
+      for (const field of schema.fields) {
+        if (field.name.endsWith('_custom')) {
+          hiddenCompanions.add(field.name)
+          customCompanionByField.set(field.name.slice(0, -'_custom'.length), field.name)
+        }
+      }
+    } else if (!isCodexMcpApproval) {
+      for (const field of schema.fields) {
+        if ((field.options?.length ?? 0) === 0) continue
+        const otherName = `${field.name}_other`
+        const companion = fieldByName.get(otherName)
+        if (
+          companion !== undefined &&
+          companion.type === 'string' &&
+          !companion.required &&
+          (companion.options?.length ?? 0) === 0
+        ) {
+          customCompanionByField.set(field.name, otherName)
+          hiddenCompanions.add(otherName)
+        }
+      }
+    }
+    const presented =
+      hiddenCompanions.size > 0 ? schema.fields.filter((field) => !hiddenCompanions.has(field.name)) : schema.fields
     const fields = presented.map((field) => {
       const scope =
         params._meta?.codex_approval_kind === 'mcp_tool_call' &&
@@ -510,7 +570,30 @@ export function createAcpNativeElicitationHandler(
         // Keep the established singleton once carrier and its batch action.
         !(scope.options.length === 1 && scope.options[0]?.value === 'once')
       const presenter = permissionScope ? (deps.permissionQuestions ?? deps.userQuestions) : deps.userQuestions
-      const answer = await presenter.ask({ questions, agent, ...(signal === undefined ? {} : { signal }) })
+      const reconnectWaitMs = deps.reconnectWaitMs ?? 0
+      const reconnectPollMs = deps.reconnectPollMs ?? 1_500
+      const reconnectDeadline = reconnectWaitMs > 0 ? Date.now() + reconnectWaitMs : 0
+      let answer: Awaited<ReturnType<AcpNativeUserQuestionService['ask']>>
+      for (;;) {
+        try {
+          answer = await presenter.ask({ questions, agent, ...(signal === undefined ? {} : { signal }) })
+          break
+        } catch (askError) {
+          if (
+            reconnectWaitMs > 0 &&
+            !signal?.aborted &&
+            isNoProviderError(askError) &&
+            Date.now() < reconnectDeadline
+          ) {
+            const continued = await waitRetryDelay(
+              Math.min(reconnectPollMs, Math.max(50, reconnectDeadline - Date.now())),
+              signal,
+            )
+            if (continued && !signal?.aborted) continue
+          }
+          throw askError
+        }
+      }
       if (signal?.aborted) return { action: 'cancel' }
       const values: { name: string; value: string | number | boolean | readonly string[] }[] = []
       for (const field of fields) {
@@ -524,15 +607,16 @@ export function createAcpNativeElicitationHandler(
           // Omit ordinary optional fields instead of fabricating an empty value.
           continue
         }
-        if (deps.openCodeQuestion && custom !== undefined) {
-          values.push({ name: `${field.name}_custom`, value: custom })
+        const companionField = customCompanionByField.get(field.name)
+        if (companionField !== undefined && custom !== undefined) {
+          values.push({ name: companionField, value: custom })
           if (item.selected.length === 0) continue
         }
         // Enum answers must be explicit displayed choices; never interpret free
         // text as a permission scope or guess from a protocol identifier.
         if (
           field.options.length > 0 &&
-          ((custom !== undefined && !deps.openCodeQuestion) ||
+          ((custom !== undefined && companionField === undefined) ||
             item.selected.some((label) => !field.options.some((option) => option.label === label)))
         )
           return { action: 'cancel' }

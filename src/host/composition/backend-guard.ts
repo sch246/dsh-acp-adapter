@@ -138,7 +138,7 @@ export function installAcpBackendGuard(ctx: Context, options: AcpBackendGuardOpt
       if (stableManaged || requiresAcpModelSwitchExit(previous, resolved, options.ownsProvider)) {
         const presets = projectionCtx.get('agentPresets', false)
         const preset = presets?.presetForSession(session)
-        const ordinary = preset !== 'acp-adapter'
+        const ordinary = preset !== 'acp-adapter' && preset !== 'acp-minimal'
         const canSwitchNamed =
           options.canSwitchNamedModel?.(resolved.provider) === true && session.header.origin !== 'subagent'
         if (

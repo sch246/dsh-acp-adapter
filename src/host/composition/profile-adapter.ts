@@ -12,7 +12,7 @@ import {
 import { ACP_ACTIVITY_RAW_MAX } from '../../persistence/sidecar.ts'
 import { sameTransferLocation } from '../../contract/handoff.ts'
 import { createCodeBuddyReviewRecorder } from './codebuddy-review.ts'
-import { SessionControls, acpSelectValues } from './session-controls.ts'
+import { SessionControls, acpSelectValues, normalizeAvailableCommands } from './session-controls.ts'
 import type {
   AcpAgentSessionSnapshotView as AgentSessionSnapshotView,
   AcpAgentSessionOptionWrite as AgentSessionOptionWrite,
@@ -111,6 +111,10 @@ import {
   type ExternalDelegationLiveFact,
   type ExternalDelegationObservation,
 } from '../../domain/subagent/external-delegation.ts'
+import { AntigravitySubagentTracker } from '../subagent/antigravity-watcher.ts'
+import { AntigravityMainTranscriptSync } from '../subagent/antigravity-main-sync.ts'
+import type { AntigravityLiveSubagentWriter } from '../subagent/antigravity-live-writer.ts'
+import type { ExternalizedPayloadItem } from '../../runtime/session/agy-tmp-payload.ts'
 import { acpCanonicalHash16, hasReconnectableDispatch, modeIntentBindingKey } from '../../persistence/sidecar.ts'
 import { acpOptionsSnapshotOf } from '../../persistence/options-snapshot.ts'
 import type { AcpBindingData, AcpFileSystemAuditData, AcpRecoveryState, AcpSidecar } from '../../persistence/sidecar.ts'
@@ -411,12 +415,22 @@ export interface AcpProfileRuntime {
   readonly currentModeId?: string | undefined
   readonly modes?: acp.SessionModeState | undefined
   readonly contextUsage?: AcpRuntimeContextUsage | undefined
+  readonly availableCommands?: readonly acp.AvailableCommand[] | undefined
   readonly lastRestoreRefreshedCancelledSession?: boolean | undefined
   /** A failed automatic turn retained by this exact runtime until Host settlement. */
   readonly pendingAgentTurnFailure?: AcpPendingAgentTurnFailure | undefined
   readonly cancelledSessionRefreshPending?: boolean | undefined
   readonly cancelledSessionRefreshBindingId?: string | undefined
   readonly isBusy?: boolean
+  readonly agyExecutionPhase?: 'idle' | 'active' | 'waiting_subagents' | undefined
+  readonly isWaitingSubagents?: boolean | undefined
+  readonly supportsSteerImageFiles?: boolean | undefined
+  notifyAgyBackgroundActivity?(): void
+  setPayloadExternalizedListener?(
+    listener:
+      | ((event: { readonly channel: 'prompt' | 'steer'; readonly items: readonly ExternalizedPayloadItem[] }) => void)
+      | undefined,
+  ): () => void
   hasPendingHostCalls?(): boolean
   toolControlOutcome?(toolCallId: string): AcpHostToolControlOutcome | undefined
   hasUncommittedHostFeedback?(): boolean
@@ -549,6 +563,53 @@ export class AcpProfileAdapter extends LlmAdapter {
     { readonly sessionId?: string; readonly key: string }
   >()
   private readonly deliveredHostInstructions = new WeakMap<AcpProfileRuntime, string>()
+  private readonly observedContextWindows = new Map<string, number>()
+  private lastKnownAvailableCommands: readonly acp.AvailableCommand[] | undefined
+  readonly antigravitySubagents: AntigravitySubagentTracker
+  readonly antigravityMainSync: AntigravityMainTranscriptSync
+
+  private fallbackAvailableCommands(): readonly acp.AvailableCommand[] | undefined {
+    if (Array.isArray(this.lastKnownAvailableCommands) && this.lastKnownAvailableCommands.length > 0)
+      return this.lastKnownAvailableCommands
+    const probe = this.probeSnapshot(`acp-${this.profileId}`)?.result
+    if (probe?.kind === 'ok' && Array.isArray(probe.availableCommands) && probe.availableCommands.length > 0)
+      return probe.availableCommands
+    return undefined
+  }
+
+  /** Commands-only snapshot for blank non-dedicated sessions selecting this ACP provider before first turn. */
+  availableCommandsOnlySnapshot(sessionId: string): AgentSessionSnapshotView | undefined {
+    const commands = normalizeAvailableCommands(this.fallbackAvailableCommands())
+    if (commands === undefined || commands.length === 0) return undefined
+    return {
+      sessionId,
+      profileId: this.profileId,
+      freshness: 'stale',
+      editable: false,
+      configOptions: [],
+      modes: null,
+      currentModeId: null,
+      contextUsage: null,
+      note: null,
+      availableCommands: commands,
+    }
+  }
+
+  private contextWindowFor(
+    provider: string,
+    model: string,
+    generation?: ProfileGeneration,
+  ): number | undefined {
+    const observed = this.observedContextWindows.get(`${provider}:${model}`)
+    if (observed !== undefined) return observed
+    const runtime = effectiveRuntimeOf(this.profileId, generation?.config)
+    if (runtime === 'antigravity') {
+      const lower = String(model ?? '').toLowerCase()
+      if (lower.includes('claude')) return 1_000_000
+      return 1_048_576
+    }
+    return undefined
+  }
 
   constructor(
     readonly profileId: string,
@@ -593,6 +654,8 @@ export class AcpProfileAdapter extends LlmAdapter {
     private readonly qwenTaskJobs?: (sessionId: string) => QwenTaskJobStarter | undefined,
     continuity?: AcpHostContinuity,
     private readonly namedSteps?: NamedModelSteps,
+    getAntigravityLiveWriter?: () => AntigravityLiveSubagentWriter | undefined,
+    getSessions?: () => unknown,
   ) {
     super()
     this.ledger = new DispatchLedger(ledgerStore)
@@ -600,6 +663,27 @@ export class AcpProfileAdapter extends LlmAdapter {
     this.continuity = continuity ?? (hostRoot === undefined ? new AcpHostContinuity() : ensureHostContinuity(hostRoot))
     this.settlementSink = this.localSettlementSink()
     this.settlementOwnerDisposer = this.continuity.settlements.registerSink(this.profileId, this, this.settlementSink)
+    this.antigravitySubagents = new AntigravitySubagentTracker({
+      ...(this.sidecar === undefined ? {} : { sidecar: this.sidecar }),
+      profileId: this.profileId,
+      ...(getAntigravityLiveWriter === undefined ? {} : { getLiveWriter: getAntigravityLiveWriter }),
+      onChildSettled: ({ parentDshSessionId }) => {
+        if (typeof parentDshSessionId === 'string') {
+          this.runtimeForSession(parentDshSessionId)?.notifyAgyBackgroundActivity?.()
+        }
+      },
+      ...(this.log === undefined ? {} : { log: this.log }),
+    })
+    this.antigravityMainSync = new AntigravityMainTranscriptSync({
+      ...(this.sidecar === undefined ? {} : { sidecar: this.sidecar }),
+      profileId: this.profileId,
+      getSessions: (getSessions ?? (() => this.hostRoot?.get?.('sessions', false))) as never,
+      isSessionBusy: (dshSessionId) => {
+        const rt = this.runtimeForSession(dshSessionId)
+        return rt?.isBusy === true || this.handoffs.has(dshSessionId)
+      },
+      ...(this.log === undefined ? {} : { log: this.log }),
+    })
     this.probeGeneration = this.generationOfSnapshot(snapshotProfile(readConfig()))
     this.sessionControls = new SessionControls(this.profileId, {
       ...(this.sidecar === undefined
@@ -632,6 +716,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       recovery: async (id) => this.recoveryStateFallback(id) ?? (await this.sidecar?.readRecoveryState(id as never)),
       restoreCancelledRuntime: (id, runtime) => this.restoreCancelledRuntimeForControl(id, runtime),
       persistSnapshot: (id, runtime) => this.persistRuntimeSnapshot(id, runtime),
+      fallbackAvailableCommands: () => this.fallbackAvailableCommands(),
       changed: (id) => this.controlsChanged?.(id),
     })
   }
@@ -851,15 +936,18 @@ export class AcpProfileAdapter extends LlmAdapter {
     // Preserve provider-local failures for the native catalog's error row.
     // An empty success hides the route and can remain cached after recovery.
     const models = await this.readModelCatalog(generation, provider)
-    if (
-      models.some((model) => isAcpCurrentConfigModel(model.id)) &&
-      hostLocale(this.hostRoot)?.toLowerCase().startsWith('zh')
-    )
-      return models.map((model) => {
-        if (isAcpCurrentConfigModel(model.id)) return { ...model, name: acpRouteNames.zh.agentCurrentConfiguration }
-        return model
-      })
-    return models
+    const isZh = hostLocale(this.hostRoot)?.toLowerCase().startsWith('zh')
+    return models.map((model) => {
+      const contextWindow =
+        (model as { readonly contextWindow?: number }).contextWindow ??
+        this.contextWindowFor(provider, model.id, generation)
+      const name = isZh && isAcpCurrentConfigModel(model.id) ? acpRouteNames.zh.agentCurrentConfiguration : model.name
+      return {
+        ...model,
+        name,
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+      }
+    })
   }
 
   /** A composer that opened before the native picker finished discovery receives that same result. */
@@ -1009,8 +1097,17 @@ export class AcpProfileAdapter extends LlmAdapter {
         )
     const { inputModalities: _probeModalities, ...identity } = found ?? { provider, id: model, name: model }
     const inputModalities = this.currentInputModalities(provider, model, generation)
+    const identityWithContext = identity as {
+      readonly context?: { readonly contextWindow?: number }
+      readonly contextWindow?: number
+    }
+    const contextWindow =
+      identityWithContext.context?.contextWindow ??
+      identityWithContext.contextWindow ??
+      this.contextWindowFor(provider, model, generation)
     return {
       ...identity,
+      ...(contextWindow === undefined ? {} : { context: { contextWindow } }),
       ...(reasoning === undefined ? {} : { reasoning }),
       ...(inputModalities === undefined ? {} : { inputModalities }),
     }
@@ -1706,7 +1803,10 @@ export class AcpProfileAdapter extends LlmAdapter {
         (modelOption.currentValue !== selection.value && !acpSelectValues(modelOption).has(selection.value)))
     ) {
       throw LlmError.fromFailure({
-        message: `ACP session does not allow model "${options.model}"`,
+        message:
+          modelOption === undefined
+            ? `ACP session does not allow model "${options.model}" (agent returned no model catalog, likely a transient loadCodeAssist EOF)`
+            : `ACP session does not allow model "${options.model}"`,
         code: 'ACP_CONFIG_UNSUPPORTED',
       })
     }
@@ -2105,7 +2205,8 @@ export class AcpProfileAdapter extends LlmAdapter {
       let remoteCancellationHook = captureRemoteCancellationHook(admissionProof)
       // Only admitted model requests may change the native tool directory.
       // Missing schemas are retained as missing and therefore fail closed.
-      self.admittedToolSchemas.set(sessionKey, options.tools)
+      const minimalAcp = session?.minimalAcp === true
+      self.admittedToolSchemas.set(sessionKey, minimalAcp ? [] : options.tools)
       self.admittedToolSchemaOwners.set(sessionKey, session?.identity ?? session ?? self)
       const profile = generation?.config
       if (profile === undefined || generation === undefined)
@@ -2143,6 +2244,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       let reconnectLifetime: ReturnType<AcpProfileAdapter['sessionOperationLifetime']> | undefined
       let terminalSettlementLifetime: (() => void) | undefined
       let stopWatchingTerminalOutcomes: (() => void) | undefined
+      let stopWatchingAgyPayloadExternalized: (() => void) | undefined
       try {
         let validatedPrompt: Awaited<ReturnType<typeof prepareAcpPrompt>>
         let persistedRecovery: AcpRecoveryState | undefined
@@ -2231,8 +2333,8 @@ export class AcpProfileAdapter extends LlmAdapter {
           }
           persistedRecovery = await durableSidecar.readRecoveryState(sessionKey as never)
           forceBlank = persistedRecovery?.lastUserAction === 'rebind-blank'
-          const modelContextSnapshots = session?.currentModelContextSnapshots?.()
-          promptSystem = hostSystemPrompt(options)
+          const modelContextSnapshots = minimalAcp ? undefined : session?.currentModelContextSnapshots?.()
+          promptSystem = minimalAcp ? undefined : hostSystemPrompt(options)
           const deliveredSystem = forceBlank ? undefined : self.deliveredHostInstructions.get(runtime)
           // A session that ACP never executed may already hold conversation:
           // another plugin answered this route, or an earlier turn failed
@@ -2250,11 +2352,13 @@ export class AcpProfileAdapter extends LlmAdapter {
             facts.soleRequestProvider === options.provider &&
             (await durableSidecar.readLatestBinding(sessionKey as never)) === undefined
           const promptOptions = {
-            ...(deliveredSystem === promptSystem ? {} : { system: promptSystem }),
+            ...(minimalAcp ? { purePassThrough: true } : {}),
+            availableCommands: runtime.availableCommands ?? self.fallbackAvailableCommands(),
+            ...(minimalAcp || deliveredSystem === promptSystem ? {} : { system: promptSystem }),
             ...(modelContextSnapshots === undefined ? {} : { modelContextSnapshots }),
-            ...(forceBlank || undeliveredStart ? { reboundAgentInstructions: options.messages } : {}),
+            ...(!minimalAcp && (forceBlank || undeliveredStart) ? { reboundAgentInstructions: options.messages } : {}),
             ...(undeliveredStart ? { undeliveredHistory: options.messages } : {}),
-            skillRoute: skillRouteForTools(options.tools),
+            skillRoute: minimalAcp ? ('disabled' as const) : skillRouteForTools(options.tools),
             imageEnabled: runtime.agentCapabilities?.promptCapabilities?.image === true,
             ...(self.attachments === undefined ? {} : { attachments: self.attachments }),
             signal: options.signal ?? new AbortController().signal,
@@ -3101,6 +3205,17 @@ export class AcpProfileAdapter extends LlmAdapter {
         const currentActivities = new Map<string, NormalizedActivity>()
         const externalDelegations: ExternalDelegationObservation[] = []
         const profileKind = effectiveRuntimeOf(self.profileId, profile) ?? self.profileId
+        const antigravityTurnToken = `${sessionKey}:${dispatchKey}`
+        if (profileKind === 'antigravity' && typeof runtime.acpSessionId === 'string') {
+          self.antigravitySubagents?.primeParent(runtime.acpSessionId, {
+            dshSessionId: sessionKey,
+            ...(session?.header?.cwd === undefined ? {} : { parentCwd: session.header.cwd }),
+            ...(session?.header?.delegationDepth === undefined
+              ? {}
+              : { parentDelegationDepth: session.header.delegationDepth }),
+          })
+          self.antigravityMainSync?.watchSession(sessionKey, runtime.acpSessionId)
+        }
         const delegationNormalizer = new ExternalDelegationNormalizer(profileKind)
         const externalFactsByTool = new Map<string, Map<string, ExternalDelegationLiveFact>>()
         const toolActivityBases = new Map<string, NormalizedActivity>()
@@ -3211,6 +3326,47 @@ export class AcpProfileAdapter extends LlmAdapter {
             if (enriched !== activity) scheduleActivity(enriched)
           }
         })
+        let agyPayloadNoticeSeq = 0
+        const formatBytesCompact = (bytes: number): string => {
+          if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+          if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+          return `${String(bytes)} B`
+        }
+        stopWatchingAgyPayloadExternalized = runtime.setPayloadExternalizedListener?.(({ channel, items }) => {
+          if (!Array.isArray(items) || items.length === 0) return
+          agyPayloadNoticeSeq += 1
+          const textItems = items.filter((item) => item.kind === 'prompt-text' || item.kind === 'steer-text')
+          const imageItems = items.filter((item) => item.kind === 'steer-image')
+          const parts: string[] = []
+          if (textItems.length > 0) {
+            const totalTextBytes = textItems.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
+            parts.push(`${String(textItems.length)} 份长文本 (${formatBytesCompact(totalTextBytes)})`)
+          }
+          if (imageItems.length > 0) {
+            const totalImgBytes = imageItems.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
+            parts.push(`${String(imageItems.length)} 张插话图片 (${formatBytesCompact(totalImgBytes)})`)
+          }
+          const prefix =
+            channel === 'steer' ? '已将插话内容转存临时文件交给 AGY' : '已将超长内容转存临时文件交给 AGY'
+          const presentation = parts.length > 0 ? `${prefix}：${parts.join('、')}` : prefix
+          scheduleActivity({
+            activityId: `agy-payload-offload:${channel}:${String(agyPayloadNoticeSeq)}`,
+            kind: 'resource',
+            status: 'completed',
+            presentation,
+            rawDetail: activityRawDetail({
+              channel,
+              retention: 'ttl-6h',
+              files: items.map((item) => ({
+                kind: item.kind,
+                path: item.filePath,
+                bytes: item.bytes,
+                ...(item.lines === undefined ? {} : { lines: item.lines }),
+                ...(item.mimeType === undefined ? {} : { mimeType: item.mimeType }),
+              })),
+            }),
+          })
+        })
         const settleRunningActivities = (): void => {
           // A prompt terminal (including cancellation) does not establish that
           // an Agent-owned tool stopped. Preserve reported tool terminals and
@@ -3295,6 +3451,9 @@ export class AcpProfileAdapter extends LlmAdapter {
           })
         }
         const toolContentBoundaries = new Map<string, boolean>()
+        const nonNegInt = (v: unknown): number | undefined =>
+          typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined
+        let latestUsageUpdate: { readonly used: number; readonly size?: number } | undefined
         const managedTurn = managedDispatch
           ? new ManagedModelTurnObservation(managedDispatch.target, managedDispatch.binding.agentSessionId)
           : undefined
@@ -3302,6 +3461,30 @@ export class AcpProfileAdapter extends LlmAdapter {
           const update = notification.update
           if (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'config_option_update')
             managedTurn?.observe(notification, acpModelConfigOption(runtime.configOptions)?.currentValue)
+          if (
+            update.sessionUpdate === 'usage_update' &&
+            (runtime.acpSessionId === undefined || notification.sessionId === runtime.acpSessionId)
+          ) {
+            const used = nonNegInt(update.used)
+            const size = nonNegInt(update.size)
+            if (size !== undefined && size > 0) {
+              self.observedContextWindows.set(`${options.provider}:${options.model}`, size)
+              const liveModel = acpModelConfigOption(runtime.configOptions)?.currentValue
+              if (typeof liveModel === 'string' && liveModel.length > 0)
+                self.observedContextWindows.set(`${options.provider}:${liveModel}`, size)
+            }
+            if (used !== undefined) {
+              latestUsageUpdate = { used, ...(size !== undefined && size > 0 ? { size } : {}) }
+              if (used > 0) {
+                pushChunk({
+                  type: 'usage',
+                  usage: { inputTokens: 0, outputTokens: 0 },
+                  contextOnly: true,
+                  contextOccupancy: latestUsageUpdate,
+                } as unknown as StreamChunk)
+              }
+            }
+          }
           const observedAt = Date.now()
           const delegation = delegationNormalizer.acceptNotification(notification, observedAt)
           if (delegation !== undefined) externalDelegations.push(delegation)
@@ -3425,6 +3608,89 @@ export class AcpProfileAdapter extends LlmAdapter {
               }
               scheduleActivity(activity)
             }
+            if (
+              profileKind === 'antigravity' &&
+              toolCall !== undefined &&
+              (toolCall.name === 'invoke_subagent' ||
+                ((update as { readonly name?: unknown }).name === 'invoke_subagent')) &&
+              typeof runtime.acpSessionId === 'string'
+            ) {
+              const owner = activityOwners.get(`tool:${toolId}`)
+              const anchor = owner?.anchor ?? currentAnchor
+              const rawPos = activityPositions.get(`tool:${toolId}`)
+              const pos = rawPos === undefined ? undefined : Math.max(0, rawPos - (owner?.offset ?? activityIndexOffset))
+              const rawIn =
+                toolCall.rawInput && typeof toolCall.rawInput === 'object'
+                  ? (toolCall.rawInput as Record<string, unknown>)
+                  : undefined
+              if (
+                rawIn !== undefined &&
+                (typeof rawIn.Prompt === 'string' ||
+                  typeof rawIn.Role === 'string' ||
+                  typeof rawIn.TypeName === 'string')
+              ) {
+                self.antigravitySubagents?.trackToolCall({
+                  turnToken: antigravityTurnToken,
+                  dshSessionId: sessionKey,
+                  acpSessionId: runtime.acpSessionId,
+                  bindingGeneration: 1,
+                  ...(session?.header?.cwd === undefined ? {} : { parentCwd: session.header.cwd }),
+                  ...(session?.header?.delegationDepth === undefined
+                    ? {}
+                    : { parentDelegationDepth: session.header.delegationDepth }),
+                  anchor,
+                  ...(pos === undefined ? {} : { contentIndex: pos }),
+                  toolCallId: toolId,
+                  rawInput: rawIn,
+                  startedAt: observedAt,
+                })
+              }
+              const tStatus = activityStatus(toolCall.status)
+              if (tStatus === 'completed' || tStatus === 'failed' || tStatus === 'cancelled')
+                self.antigravitySubagents?.onToolCallResult(
+                  anchor,
+                  toolId,
+                  tStatus,
+                  toolCall.rawOutput ??
+                    (update as { readonly rawOutput?: unknown }).rawOutput ??
+                    (update as { readonly content?: unknown }).content,
+                )
+            }
+            if (
+              profileKind === 'antigravity' &&
+              toolCall !== undefined &&
+              (toolCall.name === 'send_message' ||
+                ((update as { readonly name?: unknown }).name === 'send_message')) &&
+              typeof runtime.acpSessionId === 'string'
+            ) {
+              const rawIn =
+                toolCall.rawInput && typeof toolCall.rawInput === 'object'
+                  ? (toolCall.rawInput as Record<string, unknown>)
+                  : undefined
+              const recipient = typeof rawIn?.Recipient === 'string' ? rawIn.Recipient.trim() : ''
+              if (recipient.length > 0) {
+                const owner = activityOwners.get(`tool:${toolId}`)
+                const anchor = owner?.anchor ?? currentAnchor
+                const rawPos = activityPositions.get(`tool:${toolId}`)
+                const pos = rawPos === undefined ? undefined : Math.max(0, rawPos - (owner?.offset ?? activityIndexOffset))
+                self.antigravitySubagents?.wakeChildByConversationId({
+                  turnToken: antigravityTurnToken,
+                  dshSessionId: sessionKey,
+                  acpSessionId: runtime.acpSessionId,
+                  bindingGeneration: 1,
+                  ...(session?.header?.cwd === undefined ? {} : { parentCwd: session.header.cwd }),
+                  ...(session?.header?.delegationDepth === undefined
+                    ? {}
+                    : { parentDelegationDepth: session.header.delegationDepth }),
+                  anchor,
+                  ...(pos === undefined ? {} : { contentIndex: pos }),
+                  toolCallId: toolId,
+                  childConversationId: recipient,
+                  message: rawIn?.Message,
+                  startedAt: observedAt,
+                })
+              }
+            }
           })
           if (update.sessionUpdate === 'agent_message_chunk') {
             scheduleContent(async () => {
@@ -3470,6 +3736,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         let steeringInstructionsPending = false
         let hostInstructionOutcome: 'pending' | 'succeeded' | 'failed' = 'pending'
         const updateDeliveredHostInstructions = (): void => {
+          if (validatedPrompt.slashCommand !== undefined) return
           if (
             hostInstructionOutcome === 'succeeded' &&
             !steeringInstructionsPending &&
@@ -3525,13 +3792,16 @@ export class AcpProfileAdapter extends LlmAdapter {
               nextProof = proof
             })
             if (nextProof?.turn !== admissionProof?.turn) return false
-            const modelContextSnapshots = session?.currentModelContextSnapshots?.()
-            nextSystem = hostSystemPrompt(nextOptions)
+            const modelContextSnapshots = minimalAcp ? undefined : session?.currentModelContextSnapshots?.()
+            nextSystem = minimalAcp ? undefined : hostSystemPrompt(nextOptions)
             nextPrompt = await prepareAcpPrompt(nextMessages, {
-              ...(promptSystem === nextSystem ? {} : { system: nextSystem }),
+              ...(minimalAcp ? { purePassThrough: true } : {}),
+              ...(minimalAcp || promptSystem === nextSystem ? {} : { system: nextSystem }),
               ...(modelContextSnapshots === undefined ? {} : { modelContextSnapshots }),
-              skillRoute: skillRouteForTools(nextOptions.tools),
-              imageEnabled: runtime.agentCapabilities?.promptCapabilities?.image === true,
+              skillRoute: minimalAcp ? ('disabled' as const) : skillRouteForTools(nextOptions.tools),
+              imageEnabled:
+                runtime.agentCapabilities?.promptCapabilities?.image === true ||
+                runtime.supportsSteerImageFiles === true,
               ...(self.attachments === undefined ? {} : { attachments: self.attachments }),
               signal: promptSignal,
             })
@@ -3683,6 +3953,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           },
           {
             ...qwenPromptOptions,
+            ...(validatedPrompt.slashCommand !== undefined ? { skipContextPrefix: true } : {}),
             ...(approvalReviewAgent(self.profileId, profile) !== undefined ? { reviewInput: () => reviewInput } : {}),
             projection: validatedPrompt.projection,
             hostBodySignal,
@@ -3805,12 +4076,30 @@ export class AcpProfileAdapter extends LlmAdapter {
               )
             }
             const projectAfterFinish = async (): Promise<void> => {
+              const agyAnchorByKey = new Map<string, string>()
+              if (profileKind === 'antigravity') {
+                for (const item of self.antigravitySubagents?.collectCompletedForTurn(antigravityTurnToken) ?? []) {
+                  externalDelegations.push(item.observation)
+                  agyAnchorByKey.set(item.observation.vendorDelegationKey, item.entry.anchor)
+                }
+              }
               if (
                 externalDelegations.length === 0 ||
                 committedBinding === undefined ||
                 self.projectExternalDelegation === undefined
-              )
+              ) {
+                if (profileKind === 'antigravity') {
+                  self.antigravitySubagents?.markTurnEnded(antigravityTurnToken, committedBinding)
+                  const agySessionId = committedBinding?.agentSessionId ?? runtime.acpSessionId
+                  if (typeof agySessionId === 'string') {
+                    const scheduleMainAdvance = () => {
+                      void self.antigravityMainSync?.advanceAfterDshTurn(sessionKey, agySessionId).catch(() => undefined)
+                    }
+                    setTimeout(scheduleMainAdvance, 50).unref?.()
+                  }
+                }
                 return
+              }
               const binding = committedBinding
               const projectBatch: Parameters<NonNullable<typeof self.projectExternalDelegation>>[0] = async (
                 project,
@@ -3829,6 +4118,10 @@ export class AcpProfileAdapter extends LlmAdapter {
                         : { parentDelegationDepth: session.header.delegationDepth }),
                     })
                     if (childSessionId !== undefined) {
+                      const agyAnchor = agyAnchorByKey.get(delegation.vendorDelegationKey)
+                      if (agyAnchor !== undefined && delegation.sourceToolCallId !== undefined) {
+                        self.antigravitySubagents?.setProjectedChild(agyAnchor, delegation.sourceToolCallId, childSessionId)
+                      }
                       scheduleActivity({
                         activityId: `delegated-record:${delegation.vendorDelegationKey}`,
                         kind: 'delegated',
@@ -3868,6 +4161,17 @@ export class AcpProfileAdapter extends LlmAdapter {
                 await projectBatch(async () => {
                   throw error
                 })
+              } finally {
+                if (profileKind === 'antigravity') {
+                  self.antigravitySubagents?.markTurnEnded(antigravityTurnToken, committedBinding)
+                  const agySessionId = committedBinding?.agentSessionId ?? runtime.acpSessionId
+                  if (typeof agySessionId === 'string') {
+                    const scheduleMainAdvance = () => {
+                      void self.antigravityMainSync?.advanceAfterDshTurn(sessionKey, agySessionId).catch(() => undefined)
+                    }
+                    setTimeout(scheduleMainAdvance, 50).unref?.()
+                  }
+                }
               }
             }
             let committedActivitySeq = 0
@@ -3993,6 +4297,24 @@ export class AcpProfileAdapter extends LlmAdapter {
               })
             const isChinese = responseLocale !== undefined && /^zh(?:[-_]|$)/i.test(responseLocale)
             // This records a delivered Host tool result, not completion of the user's broader task.
+            if (
+              validatedPrompt.slashCommand !== undefined &&
+              responseFinish.kind === 'stop' &&
+              !visibleContentEmitted &&
+              !interruptedForInput &&
+              !hasFailedTool
+            ) {
+              const isCompact = validatedPrompt.slashCommand.toLowerCase() === 'compact'
+              const notice = isCompact
+                ? isChinese
+                  ? '已完成 ACP 上下文压缩，下一轮对话将使用压缩后的上下文。'
+                  : 'ACP context compaction completed. The next turn will use the compacted context.'
+                : isChinese
+                  ? `已执行 ACP 命令 /${validatedPrompt.slashCommand}。`
+                  : `Executed ACP command /${validatedPrompt.slashCommand}.`
+              reply.text(notice)
+              visibleContentEmitted = true
+            }
             const finalReason =
               responseFinish.kind === 'stop' &&
               !visibleContentEmitted &&
@@ -4069,6 +4391,44 @@ export class AcpProfileAdapter extends LlmAdapter {
               } catch {
                 self.log?.('Failed to save the confirmed ACP model for this session')
               }
+            }
+            // Translate ACP usage_update (real context occupancy) and prompt usage into
+            // native DSH TokenUsage so native ContextMeter & TurnUsagePanel work seamlessly.
+            // Note: response.usage counts in ACP (e.g. cachedReadTokens, outputTokens) can be
+            // cumulative across multiple internal tool-call steps within one turn, while DSH's
+            // contextPressure sums (inputTokens + cacheReadTokens + cacheWriteTokens) as
+            // single-request context occupancy. Always anchor total prompt-side tokens to
+            // latestUsageUpdate.used so multi-step turns never inflate ContextMeter.
+            const rawUsage = response?.usage
+            const outTokens = nonNegInt(rawUsage?.outputTokens) ?? 0
+            const rawCacheReadTokens = nonNegInt(rawUsage?.cachedReadTokens) ?? 0
+            const rawCacheWriteTokens = nonNegInt(rawUsage?.cachedWriteTokens) ?? 0
+            const reasoningTokens = nonNegInt(rawUsage?.thoughtTokens)
+            const rawInputTokens = nonNegInt(rawUsage?.inputTokens)
+            let promptOccupancy: number | undefined
+            if (latestUsageUpdate !== undefined && latestUsageUpdate.used > 0) {
+              promptOccupancy = latestUsageUpdate.used
+            } else if (rawInputTokens !== undefined) {
+              promptOccupancy =
+                rawInputTokens >= rawCacheReadTokens + rawCacheWriteTokens
+                  ? rawInputTokens
+                  : rawInputTokens + rawCacheReadTokens + rawCacheWriteTokens
+            }
+            if (promptOccupancy !== undefined && (promptOccupancy > 0 || outTokens > 0)) {
+              const cacheWriteTokens = Math.min(rawCacheWriteTokens, promptOccupancy)
+              const cacheReadTokens = Math.min(rawCacheReadTokens, Math.max(0, promptOccupancy - cacheWriteTokens))
+              const uncachedInputTokens = Math.max(0, promptOccupancy - cacheReadTokens - cacheWriteTokens)
+              pushChunk({
+                type: 'usage',
+                usage: {
+                  inputTokens: uncachedInputTokens,
+                  outputTokens: outTokens,
+                  ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+                  ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+                  ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+                },
+                ...(latestUsageUpdate !== undefined ? { contextOccupancy: latestUsageUpdate } : {}),
+              } as unknown as StreamChunk)
             }
             pushChunk({
               type: 'finish',
@@ -4462,6 +4822,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           stopWatchingInput?.()
           stopWatchingDirectory?.()
           terminalSettlementWait.dispose()
+          if (profileKind === 'antigravity') self.antigravitySubagents?.markTurnEnded(antigravityTurnToken)
           // AgentLoop closes the iterator as soon as an aborted turn observes a
           // final ACP update. Keep return() pending until the matching prompt has
           // confirmed cancellation and its dispatch record is durably settled;
@@ -4494,6 +4855,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       } finally {
         reconnectLifetime?.dispose()
         stopWatchingTerminalOutcomes?.()
+        stopWatchingAgyPayloadExternalized?.()
       }
     })()
   }
@@ -4945,6 +5307,8 @@ export class AcpProfileAdapter extends LlmAdapter {
   private async closeOwnedResources(): Promise<void> {
     const failures: unknown[] = []
     this.projectionAdmissionClosed = true
+    this.antigravitySubagents?.dispose()
+    this.antigravityMainSync?.dispose()
     this.settlementCloseController.abort(new DOMException('Adapter closed', 'AbortError'))
     const reviewsClosed = this.approvalReview?.close()
     this.sessionOperationControllers.clear()
@@ -5224,6 +5588,10 @@ export class AcpProfileAdapter extends LlmAdapter {
         )
           return
         const kind = notification.update.sessionUpdate
+        if (kind === 'available_commands_update' && Array.isArray(notification.update.availableCommands)) {
+          this.lastKnownAvailableCommands = notification.update.availableCommands
+          this.controlsChanged?.(sessionId)
+        }
         if (kind === 'config_option_update' || kind === 'current_mode_update' || kind === 'usage_update')
           void this.persistRuntimeSnapshot(sessionId, runtime)
         recordCodeBuddyReview?.(runtime.agentInfo?.name, notification)
@@ -5290,7 +5658,9 @@ export class AcpProfileAdapter extends LlmAdapter {
           ...(binding.permissionQuestions === undefined ? {} : { permissionQuestions: binding.permissionQuestions }),
           ...(binding.approval === undefined ? {} : { approval: binding.approval }),
           ...(runtime === undefined ? {} : { permissionProfile: runtime }),
-          ...(runtime === 'antigravity' ? { nativeQuestionProfile: 'antigravity' as const } : {}),
+          ...(runtime === 'antigravity'
+            ? { nativeQuestionProfile: 'antigravity' as const, reconnectWaitMs: 3_600_000 }
+            : {}),
           getAgent:
             (review.riskReviewer || review.humanReviewOnly) && context
               ? () => (context.current() ? binding.getAgent() : undefined)
@@ -5316,12 +5686,19 @@ export class AcpProfileAdapter extends LlmAdapter {
       ...sessionCompatibilityOptions(runtime, profile),
       ...(this.mcpKey === undefined
         ? {}
-        : { mcpKey: () => this.mcpKey!(sessionId, this.admittedToolSchemas.get(sessionId)) }),
+        : {
+            mcpKey: () =>
+              this.sessionOf(sessionId)?.minimalAcp === true
+                ? 'minimal-acp'
+                : this.mcpKey!(sessionId, this.admittedToolSchemas.get(sessionId)),
+          }),
       ...(this.createMcpLease === undefined
         ? {}
         : {
             createMcpLease: (capabilities: acp.AgentCapabilities | undefined) =>
-              this.createMcpLease!(sessionId, capabilities, runtime, this.admittedToolSchemas.get(sessionId)),
+              this.sessionOf(sessionId)?.minimalAcp === true
+                ? Promise.resolve(undefined)
+                : this.createMcpLease!(sessionId, capabilities, runtime, this.admittedToolSchemas.get(sessionId)),
           }),
       ...(this.log === undefined
         ? {}
@@ -5349,6 +5726,13 @@ export class AcpProfileAdapter extends LlmAdapter {
             this.sidecar!.append(sessionId as never, { kind: 'permission', data }),
           )
         : {}),
+      ...(runtime === 'antigravity'
+        ? {
+            enableAgyLifecycleHooks: true,
+            enableAgyPayloadStore: true,
+            onAgyStateChange: () => this.controlsChanged?.(sessionId),
+          }
+        : {}),
       cwd,
       ...(approvalReviewAgent(this.profileId, profile) === 'opencode' && processSeam?.localExecution === true
         ? {
@@ -5359,15 +5743,16 @@ export class AcpProfileAdapter extends LlmAdapter {
             },
           }
         : {}),
-      prepareLaunch: (config, cwd, preToolUse) =>
+      prepareLaunch: (config, cwd, preToolUse, onHookEvent) =>
         prepareAgentLaunch(
           runtime,
           config as AcpStubAgentConfig,
-          preToolUse === undefined
+          preToolUse === undefined && onHookEvent === undefined
             ? undefined
             : {
                 cwd,
-                onPreToolUse: preToolUse,
+                ...(preToolUse === undefined ? {} : { onPreToolUse: preToolUse }),
+                ...(onHookEvent === undefined ? {} : { onHookEvent }),
                 resolveExecutable: (command, env) => processSeam.resolveExecutable(command, env),
               },
         ),
@@ -5419,6 +5804,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         if (binding?.userQuestions === undefined) return { action: 'cancel' }
         return await createAcpNativeElicitationHandler({
           ...(isOpenCodeQuestion(agentTool?.agentName, params, agentTool?.toolCall) ? { openCodeQuestion: true } : {}),
+          reconnectWaitMs: 3_600_000,
           userQuestions: binding.userQuestions,
           ...(binding.permissionQuestions === undefined ? {} : { permissionQuestions: binding.permissionQuestions }),
           getAgent: binding.getAgent,

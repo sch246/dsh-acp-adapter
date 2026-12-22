@@ -128,9 +128,10 @@ describe('client contribution', () => {
         ['modelDirectories'],
         ['remote.subagents', 'uiSession'],
         ['uiSession'],
+        ['inputTriggers'],
       ]),
     )
-    expect(uiInjects).toHaveLength(4)
+    expect(uiInjects).toHaveLength(5)
     expect(definitions.map((definition) => definition.kind).sort()).toEqual([
       'acp-activity',
       'acp-activity-live',

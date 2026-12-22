@@ -1,6 +1,7 @@
 /** ACP presentation facts become native Chat nodes; execution events remain untouched. */
 import type { ChatConversationViewNode, ChatNode, AssistantBlock } from '@deepseek-ai/dsh-client-ui-chat/client'
 import {
+  isAgySubagentLiveRow,
   nativeActivityToolBlock,
   usesNativeActivityToolProjection,
   type AcpActivityNodeData,
@@ -53,7 +54,8 @@ export function activityBoundaries(
 ): Map<number, ActivityPresentationRow[]> {
   const boundaries = new Map<number, ActivityPresentationRow[]>()
   for (const row of rows) {
-    if (row.contentIndex === undefined || (!settled && row.contentIndex > count)) continue
+    if (row.contentIndex === undefined) continue
+    if (!settled && row.contentIndex > count && !isAgySubagentLiveRow(row)) continue
     const index = Math.min(row.contentIndex, count)
     const group = boundaries.get(index) ?? []
     group.push(row)
@@ -147,6 +149,7 @@ function projectActivityRow(
   // survive the move from the admitted request to that assistant's content.
   const key = JSON.stringify(['acp-activity', windowKey, row.activityId])
   const nativeTool = usesNativeActivityToolProjection(row)
+  const isAgyLive = isAgySubagentLiveRow(row)
   return {
     ...owner,
     key,
@@ -156,7 +159,11 @@ function projectActivityRow(
     // Native step groups cannot classify an unknown external tool outcome and
     // otherwise label it "Analysis completed". Keep its existing warning in
     // the turn's process disclosure, outside those completed step groups.
-    ...(row.kind === 'tool' && row.status === 'unfinished' ? { groupTree: 'process' as const } : {}),
+    ...(isAgyLive
+      ? { groupTree: 'turn' as const }
+      : row.kind === 'tool' && row.status === 'unfinished'
+        ? { groupTree: 'process' as const }
+        : {}),
   } as ChatConversationViewNode
 }
 
@@ -238,7 +245,7 @@ export function normalizeAcpChatNodes(
       window === undefined ||
       window.unavailable ||
       window.rows.length === 0 ||
-      window.rows.some((row) => row.contentIndex !== 0)
+      (window.rows.some((row) => row.contentIndex !== 0) && !window.rows.some(isAgySubagentLiveRow))
     )
       continue
     if (!markers.some((marker) => marker.visibility !== 'hidden' && !duplicateMarkers.has(marker.key))) continue

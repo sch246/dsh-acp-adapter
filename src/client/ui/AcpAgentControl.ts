@@ -2,7 +2,11 @@ import { selectedAgentProvider, useComposerDefault, type ComposerDefaultProvider
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AcpRemoteLike, AcpAgentSessionSnapshotView } from '../data/acp-remote.ts'
+import type {
+  AcpRemoteLike,
+  AcpAgentSessionSnapshotView,
+  AcpAvailableCommandView,
+} from '../data/acp-remote.ts'
 import { includesRoute, type UseRouteOwnership } from '../data/managed-routes.ts'
 import css from './AcpAgentControl.module.css'
 import { AgentSessionMenu } from './AgentSessionMenu.ts'
@@ -61,6 +65,107 @@ export function isNativePermissionSeat(
   )
 }
 
+export const acpSessionCommandsMap = new Map<string, readonly AcpAvailableCommandView[]>()
+export const acpSessionProviderMap = new Map<string, string | null>()
+const acpProviderCommandsMap = new Map<string, readonly AcpAvailableCommandView[]>()
+const acpSessionCommandListeners = new Map<string, Set<() => void>>()
+
+function notifyAcpSessionCommandListeners(sessionId: string): void {
+  const listeners = acpSessionCommandListeners.get(sessionId)
+  if (listeners) for (const listener of listeners) listener()
+}
+
+export function setAcpSessionProvider(sessionId: string, provider: string | null | undefined): void {
+  if (!sessionId) return
+  const next = provider ?? null
+  if (acpSessionProviderMap.get(sessionId) === next) return
+  acpSessionProviderMap.set(sessionId, next)
+  if (next === null) acpSessionCommandsMap.delete(sessionId)
+  notifyAcpSessionCommandListeners(sessionId)
+}
+
+export function resolveAcpSessionCommands(sessionId: string): readonly AcpAvailableCommandView[] | undefined {
+  const direct = acpSessionCommandsMap.get(sessionId)
+  if (direct && direct.length > 0) return direct
+  const provider = acpSessionProviderMap.get(sessionId)
+  if (typeof provider === 'string') {
+    const cached = acpProviderCommandsMap.get(provider)
+    if (cached && cached.length > 0) return cached
+  }
+  return undefined
+}
+
+export function setAcpSessionCommands(
+  sessionId: string,
+  commands: readonly AcpAvailableCommandView[] | undefined,
+  provider?: string | null,
+): void {
+  if (!sessionId) return
+  const list = Array.isArray(commands) ? commands : []
+  if (list.length === 0) {
+    if (acpSessionCommandsMap.delete(sessionId)) notifyAcpSessionCommandListeners(sessionId)
+    return
+  }
+  if (typeof provider === 'string') acpProviderCommandsMap.set(provider, list)
+  const prev = acpSessionCommandsMap.get(sessionId)
+  if (
+    prev &&
+    prev.length === list.length &&
+    prev.every(
+      (item, idx) =>
+        item.name === list[idx]!.name &&
+        item.description === list[idx]!.description &&
+        item.inputHint === list[idx]!.inputHint,
+    )
+  )
+    return
+  acpSessionCommandsMap.set(sessionId, list)
+  notifyAcpSessionCommandListeners(sessionId)
+}
+
+export function subscribeAcpSessionCommands(sessionId: string, listener: () => void): () => void {
+  let set = acpSessionCommandListeners.get(sessionId)
+  if (!set) {
+    set = new Set()
+    acpSessionCommandListeners.set(sessionId, set)
+  }
+  set.add(listener)
+  return () => {
+    set!.delete(listener)
+    if (set!.size === 0) acpSessionCommandListeners.delete(sessionId)
+  }
+}
+
+export function rankAcpCommands(
+  commands: readonly AcpAvailableCommandView[],
+  query: string,
+): AcpAvailableCommandView[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return [...commands]
+  const isSubsequence = (haystack: string, needle: string): boolean => {
+    let i = 0
+    for (let j = 0; j < haystack.length && i < needle.length; j++) {
+      if (haystack[j] === needle[i]) i++
+    }
+    return i === needle.length
+  }
+  const scored: { cmd: AcpAvailableCommandView; rank: number; idx: number }[] = []
+  for (let idx = 0; idx < commands.length; idx++) {
+    const cmd = commands[idx]!
+    const name = cmd.name.toLowerCase()
+    const desc = (cmd.description ?? '').toLowerCase()
+    let rank = -1
+    if (name === q) rank = 0
+    else if (name.startsWith(q)) rank = 1
+    else if (name.includes(q)) rank = 2
+    else if (isSubsequence(name, q)) rank = 3
+    else if (desc.includes(q)) rank = 4
+    if (rank >= 0) scored.push({ cmd, rank, idx })
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+  return scored.map((entry) => entry.cmd)
+}
+
 /** Small ACP-only control in DSH's native input-left extension point. */
 export function AcpAgentControl({
   sessionId,
@@ -80,7 +185,8 @@ export function AcpAgentControl({
   sessionAccessSource,
 }: AgentControlProps): ReactNode {
   const projection = useProjection('modelSelection')
-  const dedicated = useProjection('agentPreset') === 'acp-adapter'
+  const agentPreset = useProjection('agentPreset')
+  const dedicated = agentPreset === 'acp-adapter' || agentPreset === 'acp-minimal'
   const nativePermissions = useProjection('permissions')
   const nativePermissionSeat = useNativePermissionSeat((native) => native)
   const sessionTitle = useProjection('title')
@@ -113,13 +219,17 @@ export function AcpAgentControl({
     setError(null)
     setReadFailed(false)
     setSnapshot(null)
-    if (selectedProvider === undefined || sessionId === undefined) return
+    if (selectedProvider === undefined || sessionId === undefined) {
+      if (sessionId !== undefined) setAcpSessionProvider(sessionId, null)
+      return
+    }
+    setAcpSessionProvider(sessionId, selectedProvider)
     const abort = new AbortController()
     viewSignal.current = abort
     const stream = agentSessionStream(
       remote,
       streamFactory,
-      dedicated ? { sessionId, provider: selectedProvider } : sessionId,
+      { sessionId, provider: selectedProvider },
       (value) => {
         if (current !== epoch.current) return
         const pending = readFirstTurnIntent(intentKey)
@@ -132,6 +242,7 @@ export function AcpAgentControl({
         )
           finishFirstTurnIntent(intentKey, pending)
         setSnapshot(value)
+        setAcpSessionCommands(sessionId, value?.availableCommands, selectedProvider)
         setError(null)
         setReadFailed(false)
       },

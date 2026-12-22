@@ -108,6 +108,8 @@ export interface AcpNativePermissionBridgeDeps {
   readonly onUnavailable?: (issue: AcpNativeQuestionUnavailable) => void | Promise<void>
   readonly audit?: AcpPermissionAuditChannel
   readonly now?: () => number
+  readonly reconnectWaitMs?: number
+  readonly reconnectPollMs?: number
 }
 
 // Kept on the local response only. The ACP SDK serializes just the protocol fields.
@@ -824,12 +826,47 @@ export function createAcpNativePermissionHandler(
         ],
         ...(signal === undefined ? {} : { signal }),
       }
-      const answer =
-        questions === deps.permissionQuestions
-          ? await deps.permissionQuestions.ask(questionRequest, (value) => {
-              presentation = value
+      const reconnectWaitMs = nativeInteractionQuestion ? (deps.reconnectWaitMs ?? 0) : 0
+      const reconnectPollMs = deps.reconnectPollMs ?? 1_500
+      const reconnectDeadline = reconnectWaitMs > 0 ? Date.now() + reconnectWaitMs : 0
+      let answer: Awaited<ReturnType<AcpNativeUserQuestionService['ask']>>
+      for (;;) {
+        try {
+          answer =
+            questions === deps.permissionQuestions
+              ? await deps.permissionQuestions.ask(questionRequest, (value) => {
+                  presentation = value
+                })
+              : await questions.ask(questionRequest)
+          break
+        } catch (askError) {
+          const code = recordValue(askError)?.code
+          const isNoProvider =
+            code === 'NO_PROVIDER' ||
+            (askError instanceof Error && askError.message.includes('no user-questions answerer accepted the request'))
+          if (reconnectWaitMs > 0 && !signal?.aborted && isNoProvider && Date.now() < reconnectDeadline) {
+            const waitMs = Math.min(reconnectPollMs, Math.max(50, reconnectDeadline - Date.now()))
+            const continued = await new Promise<boolean>((resolve) => {
+              if (signal?.aborted) {
+                resolve(false)
+                return
+              }
+              const onAbort = () => {
+                clearTimeout(timer)
+                resolve(false)
+              }
+              const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort)
+                resolve(true)
+              }, waitMs)
+              timer.unref?.()
+              signal?.addEventListener('abort', onAbort, { once: true })
             })
-          : await questions.ask(questionRequest)
+            if (continued && !signal?.aborted) continue
+          }
+          throw askError
+        }
+      }
       if (signal !== undefined && signal.aborted) return decide({ outcome: 'cancelled', note: 'cancelled' })
       const selected = answer.answers.find((item) => item.id === questionId)
       if (selected === undefined || selected.custom !== undefined || selected.selected.length !== 1)

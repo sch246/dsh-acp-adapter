@@ -257,6 +257,8 @@ export interface AcpProbeResult {
    * `config_option_update` 推送兜底（devin 实测流量顺序）。
    */
   configOptions: acp.SessionConfigOption[] | undefined
+  /** Initial slash commands advertised asynchronously right after session/new. */
+  availableCommands?: readonly acp.AvailableCommand[] | undefined
   /** Detached per-model configuration, excluding the repeated model catalog.
    * Only an exact Agent-confirmed model response authorizes these controls. */
   modelConfigOptions?: Readonly<Record<string, readonly acp.SessionConfigOption[]>>

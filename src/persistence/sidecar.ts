@@ -641,6 +641,13 @@ export interface AcpSidecar {
   clearMemberModelSelection(sessionId: SessionId, selection: AcpMemberModelSelection): Promise<void>
   /** 读该会话的 last-known option 快照；无行/畸形 → `undefined`（畸形行 warn 一次）。 */
   readOptionSnapshot(sessionId: SessionId): Promise<AcpOptionsSnapshotRecord | undefined>
+  upsertLiveSubagentChild(record: AcpLiveSubagentChildInput): AcpLiveSubagentChildRecord | undefined
+  getLiveSubagentChildByVendorId(vendorChildId: string): AcpLiveSubagentChildRecord | undefined
+  getLiveSubagentChildByDshSessionId(dshChildSessionId: string): AcpLiveSubagentChildRecord | undefined
+  hasLiveSubagentChild(dshChildSessionId: string): boolean
+  listLiveSubagentChildren(parentDshSessionId?: string): AcpLiveSubagentChildRecord[]
+  readAgyMainSyncState(dshSessionId: string): AcpAgyMainSyncState | undefined
+  writeAgyMainSyncState(record: AcpAgyMainSyncStateInput): AcpAgyMainSyncState
   /**
    * 落齐非审批审计队列：排队记录批量事务落库后做一轮 WAL checkpoint
    * （PASSIVE）并复 chmod wal/shm。生产接线：AcpAgent turn 收束与 dispose 前调用；
@@ -649,6 +656,58 @@ export interface AcpSidecar {
   flush(): Promise<void>
   /** 关闭存储：落齐队列 + WAL checkpoint（TRUNCATE）+ 关闭连接。幂等；之后的方法调用会按需重开库。 */
   dispose(): Promise<void>
+}
+
+export interface AcpLiveSubagentChildRecord {
+  readonly vendorChildId: string
+  readonly dshChildSessionId: string
+  readonly parentDshSessionId: string
+  readonly rootAcpSessionId: string
+  readonly profileId: string
+  readonly profileKind: string
+  readonly bindingGeneration: number
+  readonly label: string
+  readonly mode: string
+  readonly cwd?: string
+  readonly delegationDepth: number
+  readonly transcriptPath: string
+  readonly takeoverState: string
+  readonly state: Record<string, unknown>
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export interface AcpLiveSubagentChildInput {
+  readonly vendorChildId: string
+  readonly dshChildSessionId: string
+  readonly parentDshSessionId: string
+  readonly rootAcpSessionId: string
+  readonly profileId: string
+  readonly profileKind: string
+  readonly bindingGeneration?: number | undefined
+  readonly label?: string | undefined
+  readonly mode?: string | undefined
+  readonly cwd?: string | undefined
+  readonly delegationDepth?: number | undefined
+  readonly transcriptPath: string
+  readonly takeoverState?: string | undefined
+  readonly state?: Record<string, unknown> | undefined
+  readonly createdAt?: number | undefined
+  readonly updatedAt?: number | undefined
+}
+
+export interface AcpAgyMainSyncState {
+  readonly dshSessionId: string
+  readonly acpSessionId: string
+  readonly lastSyncedStepIndex: number
+  readonly updatedAt: number
+}
+
+export interface AcpAgyMainSyncStateInput {
+  readonly dshSessionId: string
+  readonly acpSessionId: string
+  readonly lastSyncedStepIndex: number
+  readonly updatedAt?: number
 }
 
 /** {@link createAcpSidecar} 的构造项。 */
@@ -999,6 +1058,32 @@ CREATE INDEX IF NOT EXISTS activity_session_id_revision_desc
   ON activity_journal(dsh_session_id, activity_id, revision_seq DESC);
 CREATE INDEX IF NOT EXISTS activity_session_anchor_id_revision_desc
   ON activity_journal(dsh_session_id, prompt_anchor_message_id, activity_id, revision_seq DESC);
+CREATE TABLE IF NOT EXISTS live_subagent_children (
+  vendor_child_id TEXT PRIMARY KEY,
+  dsh_child_session_id TEXT NOT NULL UNIQUE,
+  parent_dsh_session_id TEXT NOT NULL,
+  root_acp_session_id TEXT NOT NULL,
+  profile_id TEXT NOT NULL,
+  profile_kind TEXT NOT NULL,
+  binding_generation INTEGER NOT NULL DEFAULT 1,
+  label TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'one-shot',
+  cwd TEXT,
+  delegation_depth INTEGER NOT NULL DEFAULT 1,
+  transcript_path TEXT NOT NULL,
+  takeover_state TEXT NOT NULL DEFAULT 'active',
+  state_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS live_subagent_children_parent
+  ON live_subagent_children(parent_dsh_session_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS antigravity_main_sync_state (
+  dsh_session_id TEXT PRIMARY KEY,
+  acp_session_id TEXT NOT NULL,
+  last_synced_step_index INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
 `
 
 const ACTIVITY_JOURNAL_CURRENT_SCHEMA = `CREATE TABLE activity_journal (
@@ -1157,6 +1242,13 @@ class SidecarStore implements AcpSidecar {
   private stmtUpsertRecoveryState: StatementSync | undefined
   private stmtGetMemberModelSelection: StatementSync | undefined
   private stmtUpsertMemberModelSelection: StatementSync | undefined
+  private stmtLiveChildGetByVendor: StatementSync | undefined
+  private stmtLiveChildGetByDsh: StatementSync | undefined
+  private stmtLiveChildListAll: StatementSync | undefined
+  private stmtLiveChildListByParent: StatementSync | undefined
+  private stmtLiveChildUpsert: StatementSync | undefined
+  private stmtAgyMainSyncGet: StatementSync | undefined
+  private stmtAgyMainSyncUpsert: StatementSync | undefined
   private queue: QueuedAudit[] = []
   private readonly uncommittedWithdrawals: UncommittedWithdrawals
   private queueDrainScheduled = false
@@ -1366,6 +1458,34 @@ class SidecarStore implements AcpSidecar {
     this.stmtUpsertMemberModelSelection = db.prepare(
       'INSERT INTO member_model_selections (dsh_session_id, binding_key, model_id, session_seq, native_selection_key) VALUES (?, ?, ?, ?, ?) ON CONFLICT(dsh_session_id) DO UPDATE SET binding_key = excluded.binding_key, model_id = excluded.model_id, session_seq = excluded.session_seq, native_selection_key = excluded.native_selection_key',
     )
+    this.stmtLiveChildGetByVendor = db.prepare('SELECT * FROM live_subagent_children WHERE vendor_child_id = ?')
+    this.stmtLiveChildGetByDsh = db.prepare('SELECT * FROM live_subagent_children WHERE dsh_child_session_id = ?')
+    this.stmtLiveChildListAll = db.prepare('SELECT * FROM live_subagent_children ORDER BY updated_at DESC')
+    this.stmtLiveChildListByParent = db.prepare(
+      'SELECT * FROM live_subagent_children WHERE parent_dsh_session_id = ? ORDER BY updated_at DESC',
+    )
+    this.stmtAgyMainSyncGet = db.prepare(
+      'SELECT dsh_session_id, acp_session_id, last_synced_step_index, updated_at FROM antigravity_main_sync_state WHERE dsh_session_id = ?',
+    )
+    this.stmtAgyMainSyncUpsert = db.prepare(`INSERT INTO antigravity_main_sync_state (dsh_session_id, acp_session_id, last_synced_step_index, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(dsh_session_id) DO UPDATE SET
+        acp_session_id = excluded.acp_session_id,
+        last_synced_step_index = excluded.last_synced_step_index,
+        updated_at = excluded.updated_at`)
+    this.stmtLiveChildUpsert = db.prepare(`INSERT INTO live_subagent_children (
+      vendor_child_id, dsh_child_session_id, parent_dsh_session_id, root_acp_session_id,
+      profile_id, profile_kind, binding_generation, label, mode, cwd, delegation_depth,
+      transcript_path, takeover_state, state_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(vendor_child_id) DO UPDATE SET
+      label = excluded.label,
+      mode = excluded.mode,
+      cwd = COALESCE(excluded.cwd, live_subagent_children.cwd),
+      transcript_path = excluded.transcript_path,
+      takeover_state = excluded.takeover_state,
+      state_json = excluded.state_json,
+      updated_at = excluded.updated_at`)
     try {
       chmodSync(this.dbPath, 0o600)
     } catch (error: unknown) {
@@ -2353,6 +2473,136 @@ class SidecarStore implements AcpSidecar {
     return db
       .prepare(`SELECT COALESCE(MAX(revision_seq), 0) AS head FROM activity_journal WHERE ${where}`)
       .get(...params)
+  }
+
+  private rowToLiveSubagentChild(row: Record<string, unknown> | undefined | null): AcpLiveSubagentChildRecord | undefined {
+    if (row === undefined || row === null) return undefined
+    let state: Record<string, unknown> = {}
+    try {
+      const parsed: unknown = JSON.parse(String(row.state_json ?? '{}'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) state = parsed as Record<string, unknown>
+    } catch {
+      state = {}
+    }
+    return {
+      vendorChildId: String(row.vendor_child_id),
+      dshChildSessionId: String(row.dsh_child_session_id),
+      parentDshSessionId: String(row.parent_dsh_session_id),
+      rootAcpSessionId: String(row.root_acp_session_id),
+      profileId: String(row.profile_id),
+      profileKind: String(row.profile_kind),
+      bindingGeneration: Number(row.binding_generation ?? 1),
+      label: String(row.label),
+      mode: String(row.mode ?? 'one-shot'),
+      ...(typeof row.cwd === 'string' && row.cwd.length > 0 ? { cwd: row.cwd } : {}),
+      delegationDepth: Number(row.delegation_depth ?? 1),
+      transcriptPath: String(row.transcript_path),
+      takeoverState: String(row.takeover_state ?? 'active'),
+      state,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }
+  }
+
+  upsertLiveSubagentChild(record: AcpLiveSubagentChildInput): AcpLiveSubagentChildRecord | undefined {
+    assertSafeSessionId(record.dshChildSessionId)
+    assertSafeSessionId(record.parentDshSessionId)
+    const now = Number.isSafeInteger(record.updatedAt) ? record.updatedAt! : this.now()
+    const createdAt = Number.isSafeInteger(record.createdAt) ? record.createdAt! : now
+    const db = this.ensureDb()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      this.stmtLiveChildUpsert?.run(
+        String(record.vendorChildId),
+        String(record.dshChildSessionId),
+        String(record.parentDshSessionId),
+        String(record.rootAcpSessionId),
+        String(record.profileId),
+        String(record.profileKind),
+        Number.isInteger(record.bindingGeneration) ? record.bindingGeneration! : 1,
+        String(record.label || 'Subagent').slice(0, 256),
+        String(record.mode || 'one-shot'),
+        typeof record.cwd === 'string' && record.cwd.length > 0 ? record.cwd : null,
+        Number.isInteger(record.delegationDepth) && record.delegationDepth! >= 1 ? record.delegationDepth! : 1,
+        String(record.transcriptPath),
+        String(record.takeoverState || 'active'),
+        JSON.stringify(record.state ?? {}),
+        createdAt,
+        now,
+      )
+      const saved = this.stmtLiveChildGetByVendor?.get(String(record.vendorChildId)) as
+        | Record<string, unknown>
+        | undefined
+      db.exec('COMMIT')
+      return this.rowToLiveSubagentChild(saved)
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        /* best effort */
+      }
+      throw error
+    }
+  }
+
+  getLiveSubagentChildByVendorId(vendorChildId: string): AcpLiveSubagentChildRecord | undefined {
+    if (typeof vendorChildId !== 'string' || vendorChildId.length === 0) return undefined
+    const db = this.openIfExists()
+    if (db === undefined) return undefined
+    return this.rowToLiveSubagentChild(
+      this.stmtLiveChildGetByVendor?.get(vendorChildId) as Record<string, unknown> | undefined,
+    )
+  }
+
+  getLiveSubagentChildByDshSessionId(dshChildSessionId: string): AcpLiveSubagentChildRecord | undefined {
+    if (typeof dshChildSessionId !== 'string' || dshChildSessionId.length === 0) return undefined
+    const db = this.openIfExists()
+    if (db === undefined) return undefined
+    return this.rowToLiveSubagentChild(
+      this.stmtLiveChildGetByDsh?.get(dshChildSessionId) as Record<string, unknown> | undefined,
+    )
+  }
+
+  hasLiveSubagentChild(dshChildSessionId: string): boolean {
+    return this.getLiveSubagentChildByDshSessionId(dshChildSessionId) !== undefined
+  }
+
+  listLiveSubagentChildren(parentDshSessionId?: string): AcpLiveSubagentChildRecord[] {
+    const db = this.openIfExists()
+    if (db === undefined) return []
+    const rows =
+      typeof parentDshSessionId === 'string' && parentDshSessionId.length > 0
+        ? ((this.stmtLiveChildListByParent?.all(parentDshSessionId) as Record<string, unknown>[] | undefined) ?? [])
+        : ((this.stmtLiveChildListAll?.all() as Record<string, unknown>[] | undefined) ?? [])
+    return rows
+      .map((row) => this.rowToLiveSubagentChild(row))
+      .filter((row): row is AcpLiveSubagentChildRecord => row !== undefined)
+  }
+
+  readAgyMainSyncState(dshSessionId: string): AcpAgyMainSyncState | undefined {
+    if (typeof dshSessionId !== 'string' || dshSessionId.length === 0) return undefined
+    const db = this.openIfExists()
+    if (db === undefined) return undefined
+    const row = this.stmtAgyMainSyncGet?.get(dshSessionId) as Record<string, unknown> | undefined
+    if (!row) return undefined
+    return {
+      dshSessionId: String(row.dsh_session_id),
+      acpSessionId: String(row.acp_session_id),
+      lastSyncedStepIndex: Number(row.last_synced_step_index),
+      updatedAt: Number(row.updated_at),
+    }
+  }
+
+  writeAgyMainSyncState(record: AcpAgyMainSyncStateInput): AcpAgyMainSyncState {
+    this.ensureDb()
+    const now = record.updatedAt ?? Date.now()
+    this.stmtAgyMainSyncUpsert?.run(record.dshSessionId, record.acpSessionId, record.lastSyncedStepIndex, now)
+    return {
+      dshSessionId: record.dshSessionId,
+      acpSessionId: record.acpSessionId,
+      lastSyncedStepIndex: record.lastSyncedStepIndex,
+      updatedAt: now,
+    }
   }
 
   flush(): Promise<void> {

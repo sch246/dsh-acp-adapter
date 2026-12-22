@@ -76,9 +76,10 @@ export async function retryModelSwitchInput(
   if (resolved === undefined || 'error' in resolved) throw unavailable()
   const { agent } = resolved
   await agent.runMaintenance(async (maintenanceSignal) => {
+    const isDedicatedPreset = (p: string | undefined): boolean => p === 'acp-adapter' || p === 'acp-minimal'
     const currentRoute = () =>
       agent.model.current() ??
-      (ctx.get('agentPresets', false)?.composedPreset(agent.ctx) === 'acp-adapter'
+      (isDedicatedPreset(ctx.get('agentPresets', false)?.composedPreset(agent.ctx))
         ? ctx.get('agentDefaultModel', false)?.currentSelection()
         : undefined)
     const current = currentRoute()
@@ -99,7 +100,7 @@ export async function retryModelSwitchInput(
       !authorized() ||
       ctx.get('agents', false)?.get(id) !== agent ||
       ctx.get('sessions', false)?.get(id) !== agent.session ||
-      (ctx.get('agentPresets', false)?.composedPreset(agent.ctx) !== 'acp-adapter' &&
+      (!isDedicatedPreset(ctx.get('agentPresets', false)?.composedPreset(agent.ctx)) &&
         !permitsManagedModelScope(ctx, agent, current.model) &&
         !(
           canSwitchNamed?.(current.provider) &&

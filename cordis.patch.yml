@@ -66,3 +66,12 @@
             name: '@deepseek-ai/dsh-tool-present'
           # Context compression and private planning belong to the external Agent.
           # Creator and delegated workflows remain available in the native presets.
+    - id: preset-acp-minimal
+      name: '@deepseek-ai/dsh-agent-preset'
+      inject: [dshAcp]
+      config:
+        id: acp-minimal
+        name: 极简 ACP
+        description: 纯净直连外部 ACP Agent：不注入 DSH 技能、提示词与桥接工具，完全使用外部 Agent 自身的上下文、规则与原生工具。
+        order: 6
+        plugins: []

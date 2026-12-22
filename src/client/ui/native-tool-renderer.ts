@@ -107,6 +107,7 @@ export function mountNativeEntry(
     factory?: boolean
     registration?: Record<string, unknown>
     wrap?: (Native: ComponentType<EntryProps>, props: EntryProps) => ReactNode
+    wrapChild?: (entry: StoredEntry, Native: ComponentType<EntryProps>, props: EntryProps) => ReactNode
   } = {},
 ): () => void {
   const mountId = [...crypto.getRandomValues(new Uint32Array(4))].map((value) => value.toString(16)).join('-')
@@ -153,7 +154,9 @@ export function mountNativeEntry(
       const render =
         root && options.wrap !== undefined
           ? options.wrap
-          : (component: ComponentType<EntryProps>, value: EntryProps) => h(component, value)
+          : !root && options.wrapChild !== undefined
+            ? (component: ComponentType<EntryProps>, value: EntryProps) => options.wrapChild!(entry, component, value)
+            : (component: ComponentType<EntryProps>, value: EntryProps) => h(component, value)
       return render(Native, {
         ...props,
         ...(translate === sourceTranslate ? {} : { t: translate }),

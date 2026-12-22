@@ -14,7 +14,19 @@ import type { AcpConnectionSpec, AcpSpawnPlanView } from '../process/types.ts'
 import type { SubprocessSeam } from '../process/subprocess.ts'
 import type { AgyPreToolUseInput, AgyPreToolUseReply } from '../process/agy-pre-tool-use.ts'
 import { AgyPreToolCalls } from './agy-pre-tool.ts'
-import { HOOK_UNAVAILABLE } from '../process/agy-hook-wire.ts'
+import { AgyHookBridge, type AgyExecutionPhase, type AgyHookBridgeState } from './agy-hook-bridge.ts'
+import {
+  AgySessionPayloadStore,
+  type AgyPayloadStoreOptions,
+  type ExternalizedPayloadItem,
+} from './agy-tmp-payload.ts'
+import { resolveAgyTranscriptPath } from '../../host/subagent/antigravity-watcher.ts'
+import {
+  HOOK_PASSTHROUGH,
+  HOOK_UNAVAILABLE,
+  type AgyLifecycleHookEvent as AgyHookEventInput,
+  type AgyLifecycleHookReply as AgyHookEventReply,
+} from '../process/agy-hook-wire.ts'
 import { realpath } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { processWarningReporter } from '../process/warnings.ts'
@@ -153,6 +165,7 @@ export interface AcpSessionRuntimeOptions {
     config: AcpRuntimeConfig,
     cwd: string,
     preToolUse?: (input: AgyPreToolUseInput, signal: AbortSignal) => Promise<AgyPreToolUseReply>,
+    onHookEvent?: (event: AgyHookEventInput, signal: AbortSignal) => Promise<AgyHookEventReply>,
   ) => Promise<AcpRuntimeLaunch>
   /** Optional host capability handlers, created after the native launch environment is known. */
   readonly createFileSystemHandlers?: (context: {
@@ -210,6 +223,15 @@ export interface AcpSessionRuntimeOptions {
   readonly unannouncedIdleMs?: number
   /** Internal seam for an automatic turn that no Host call has adopted. */
   readonly agentTurnAdoptionMs?: number
+  /** Enable AGY lifecycle hooks (Stop / PostToolUse / PreInvocation / PostInvocation). */
+  readonly enableAgyLifecycleHooks?: boolean
+  /** Enable shared temp payload store for oversized prompts and steer attachments. */
+  readonly enableAgyPayloadStore?: boolean
+  readonly agyPayloadStoreOptions?: AgyPayloadStoreOptions
+  readonly agyStopHoldMs?: number
+  readonly agyLongStopHoldMs?: number
+  readonly agyMaxForcedContinuations?: number
+  readonly onAgyStateChange?: (state: AgyHookBridgeState) => void
 }
 
 export type AcpForkPreDispatchCode = 'ACP_FORK_UNSUPPORTED' | 'ACP_FORK_PRECONDITION_FAILED' | 'ACP_FORK_INTENT_FAILED'
@@ -281,6 +303,8 @@ export interface AcpPromptOptions {
   readonly followupProjection?: AcpPromptProjection | undefined
   /** Already-admitted non-Qwen input, dispatched after a confirmed adopted terminal response. */
   readonly followupContent?: acp.ContentBlock[]
+  /** Skip prepending DSH MCP/policy context blocks (used for ACP slash commands). */
+  readonly skipContextPrefix?: boolean
 }
 
 /** An automatic turn must retain uncertainty until an explicit terminal outcome. */
@@ -489,6 +513,18 @@ async function raceAbort<T>(pending: Promise<T>, signal: AbortSignal | undefined
 
 /** A bounded, detached ACP session configuration snapshot. */
 /** One reusable ACP connection/session, lazily started on the first prompt. */
+function hasAcpModelConfigOption(configOptions: readonly acp.SessionConfigOption[] | undefined): boolean {
+  if (!Array.isArray(configOptions)) return false
+  return configOptions.some(
+    (option) =>
+      option !== null &&
+      typeof option === 'object' &&
+      option.type === 'select' &&
+      (String(option.category ?? '').trim().toLowerCase() === 'model' ||
+        String(option.id ?? '').trim().toLowerCase() === 'model'),
+  )
+}
+
 export class AcpSessionRuntime {
   private verifiedReviewConnection: AcpClientConnection | undefined
   private connection: AcpClientConnection | undefined
@@ -511,7 +547,14 @@ export class AcpSessionRuntime {
         readonly generation: number
         readonly connection: AcpClientConnection
         readonly connectionAbort: AbortController
-        readonly updates: Map<string, { configOptions?: acp.SessionConfigOption[]; currentModeId?: string }>
+        readonly updates: Map<
+          string,
+          {
+            configOptions?: acp.SessionConfigOption[]
+            currentModeId?: string
+            availableCommands?: readonly acp.AvailableCommand[]
+          }
+        >
       }
     | undefined
   private promptAbort: AbortController | undefined
@@ -521,6 +564,7 @@ export class AcpSessionRuntime {
   private currentMode: string | undefined
   private modeSnapshot: acp.SessionModeState | undefined
   private usageSnapshot: AcpRuntimeContextUsage | undefined
+  private availableCommandsSnapshot: readonly acp.AvailableCommand[] | undefined
   // Receipts are transport-local, including when resume returns the same ACP id.
   private modelProjection: { key: string; confirmed: boolean } | undefined
   // null confirms an absent bridge. A resumed/forked Agent may remember an older one.
@@ -542,11 +586,51 @@ export class AcpSessionRuntime {
   private promptToolSnapshots: Map<string, acp.ToolCallUpdate> | undefined
   private readonly reviewedOperations = new WeakMap<acp.ToolCallUpdate, acp.ToolCallUpdate>()
   private readonly preToolCalls = new AgyPreToolCalls()
+  private agyHookBridge: AgyHookBridge | undefined
+  private agyPayloadStore: AgySessionPayloadStore | undefined
+  private agyPayloadExternalizedListener:
+    | ((event: { readonly channel: 'prompt' | 'steer'; readonly items: readonly ExternalizedPayloadItem[] }) => void)
+    | undefined
+  private agyLifecycleHooksActive = false
   private readonly cancelGraceMs: number
   private readonly retiredMcpLeases = new Set<AcpMcpLease>()
 
+  private hasObservedAgyBackgroundWork(): boolean {
+    const snapshots = this.promptToolSnapshots
+    if (snapshots === undefined) return false
+    for (const call of snapshots.values()) {
+      const name = call.name ?? call.title ?? ''
+      if (name === 'invoke_subagent' || name === 'run_command' || name === 'bash' || call.kind === 'execute') {
+        return true
+      }
+    }
+    return false
+  }
+
+  private createAgyHookBridge(): AgyHookBridge {
+    return new AgyHookBridge({
+      ...(this.options.agyStopHoldMs === undefined ? {} : { stopHoldMs: this.options.agyStopHoldMs }),
+      ...(this.options.agyLongStopHoldMs === undefined ? {} : { longStopHoldMs: this.options.agyLongStopHoldMs }),
+      ...(this.options.agyMaxForcedContinuations === undefined
+        ? {}
+        : { maxForcedContinuations: this.options.agyMaxForcedContinuations }),
+      isPromptActive: () => this.promptActive && this.wirePromptActive,
+      getSessionId: () => this.sessionId,
+      getTranscriptPath: () => (this.sessionId ? resolveAgyTranscriptPath(this.sessionId) : undefined),
+      hasBackgroundWork: () => this.hasObservedAgyBackgroundWork(),
+      onStateChange: (state) => this.options.onAgyStateChange?.(state),
+      onWarn: (message) => this.options.onProcessWarn?.(message),
+    })
+  }
+
   constructor(private readonly options: AcpSessionRuntimeOptions) {
     this.cancelGraceMs = options.cancelGraceMs ?? ACP_CANCEL_SETTLE_GRACE_MS
+    if (options.enableAgyPayloadStore === true || options.enableAgyLifecycleHooks === true) {
+      this.agyPayloadStore = new AgySessionPayloadStore(options.agyPayloadStoreOptions)
+    }
+    if (options.enableAgyLifecycleHooks === true) {
+      this.agyHookBridge = this.createAgyHookBridge()
+    }
   }
 
   get acpSessionId(): string | undefined {
@@ -598,6 +682,10 @@ export class AcpSessionRuntime {
   /** ACP context occupancy/cumulative cost; intentionally not DSH TokenUsage. */
   get contextUsage(): AcpRuntimeContextUsage | undefined {
     return this.usageSnapshot
+  }
+  /** Slash commands advertised by the ACP Agent via available_commands_update. */
+  get availableCommands(): readonly acp.AvailableCommand[] | undefined {
+    return this.availableCommandsSnapshot
   }
   get lastRestoreRefreshedCancelledSession(): boolean {
     return this.lastRestoreRefreshedCancelledSessionValue
@@ -680,11 +768,52 @@ export class AcpSessionRuntime {
   private policyFeedback: { sessionId: string; feedback: AcpPermissionFeedback }[] = []
   private qwenTasks: QwenBackgroundTasks | undefined
   get canSteer(): boolean {
+    const transportSteer = this.connection?.supportsSteering === true
+    const agyHookSteer = this.agyLifecycleHooksActive && this.agyHookBridge !== undefined
     return (
-      this.connection?.supportsSteering === true &&
+      (transportSteer || agyHookSteer) &&
       this.pendingQuestions === 0 &&
       this.mcpLease?.needsRefresh?.() !== true
     )
+  }
+
+  get supportsSteerImageFiles(): boolean {
+    return this.agyLifecycleHooksActive && this.agyHookBridge !== undefined && this.agyPayloadStore !== undefined
+  }
+
+  get agyExecutionPhase(): AgyExecutionPhase {
+    return this.agyHookBridge?.executionPhase ?? (this.promptActive ? 'active' : 'idle')
+  }
+
+  get isWaitingSubagents(): boolean {
+    return this.agyHookBridge?.isWaitingSubagents === true
+  }
+
+  notifyAgyBackgroundActivity(): void {
+    this.agyHookBridge?.notifyBackgroundActivity()
+  }
+
+  setPayloadExternalizedListener(
+    listener:
+      | ((event: { readonly channel: 'prompt' | 'steer'; readonly items: readonly ExternalizedPayloadItem[] }) => void)
+      | undefined,
+  ): () => void {
+    this.agyPayloadExternalizedListener = listener
+    return () => {
+      if (this.agyPayloadExternalizedListener === listener) this.agyPayloadExternalizedListener = undefined
+    }
+  }
+
+  private emitAgyPayloadExternalized(
+    channel: 'prompt' | 'steer',
+    items: readonly ExternalizedPayloadItem[],
+  ): void {
+    if (!Array.isArray(items) || items.length === 0) return
+    try {
+      this.agyPayloadExternalizedListener?.({ channel, items })
+    } catch {
+      // Presentation aid only; never break prompt or steer execution.
+    }
   }
 
   private beginModelProjection(content: acp.ContentBlock[], projection?: AcpPromptProjection) {
@@ -708,20 +837,50 @@ export class AcpSessionRuntime {
   ): Promise<'injected' | 'promptRequired'> {
     if (!this.canSteer || !this.promptActive || this.sessionId === undefined) return 'promptRequired'
     const candidate = this.beginModelProjection(content, projection)
-    const result = await this.connection!.steer(this.sessionId, candidate.content, onDispatch)
-    if (result === 'injected') candidate.confirm()
-    return result
+    if (this.connection?.supportsSteering === true) {
+      const result = await this.connection.steer(this.sessionId, candidate.content, onDispatch)
+      if (result === 'injected') candidate.confirm()
+      return result
+    }
+    if (this.agyLifecycleHooksActive && this.agyHookBridge !== undefined) {
+      const store = (this.agyPayloadStore ??= new AgySessionPayloadStore(this.options.agyPayloadStoreOptions))
+      const formatted = await store.formatSteerPayload(candidate.content)
+      const result = await this.agyHookBridge.enqueueSteer(formatted.text, onDispatch, this.permissionSignal())
+      if (result === 'injected') {
+        candidate.confirm()
+        this.emitAgyPayloadExternalized('steer', formatted.items)
+      }
+      return result
+    }
+    return 'promptRequired'
   }
 
   async start(signal?: AbortSignal): Promise<void> {
-    await this.initialize(signal)
-    if (this.agentTurnFailure !== undefined) return
-    if (this.sessionId !== undefined) return
-    const starting = this.starting ?? this.beginStartup((owner) => this.createSession(owner, signal))
-    try {
-      await starting.task
-    } finally {
-      if (this.starting === starting) this.starting = undefined
+    const maxAttempts = this.options.enableAgyLifecycleHooks === true ? 2 : 1
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      await this.initialize(signal)
+      if (this.agentTurnFailure !== undefined) return
+      if (this.sessionId !== undefined) return
+      const starting = this.starting ?? this.beginStartup((owner) => this.createSession(owner, signal))
+      try {
+        await starting.task
+      } finally {
+        if (this.starting === starting) this.starting = undefined
+      }
+      if (
+        attempt < maxAttempts &&
+        this.sessionId !== undefined &&
+        !hasAcpModelConfigOption(this.configSnapshot) &&
+        signal?.aborted !== true
+      ) {
+        this.options.onProcessWarn?.(
+          'Antigravity ACP cold start returned no model options (likely transient loadCodeAssist EOF); retrying once with a fresh process',
+        )
+        await this.close()
+        await waitForReconnect(signal, 300)
+        continue
+      }
+      return
     }
   }
 
@@ -868,44 +1027,64 @@ export class AcpSessionRuntime {
     signal?: AbortSignal,
     onReplay?: (notification: AcpSessionNotification) => void,
   ): Promise<'resumed' | 'loaded'> {
-    await this.initialize(signal)
-    const connection = this.connection
-    if (connection === undefined) throw new Error('ACP connection is not started')
-    assertBoundAgent(binding, connection.agentInfo, connection.protocolVersion)
-    const caps = connection.agentCapabilities
-    const mcpServers = this.mcpLease?.servers ?? []
-    const rpcOptions = signal === undefined ? {} : { signal }
-    this.replayHandler = onReplay
-    this.restoringSessionId = binding.agentSessionId
-    // A cancelled runtime may retain its last controls for passive display.
-    // Only this load's response or same-session updates can confirm a switch.
-    if (binding.requireFreshConfig) this.configSnapshot = undefined
-    try {
-      if (caps?.sessionCapabilities?.resume != null) {
-        const response = await connection.resumeSession(
-          binding.agentSessionId,
-          { cwd: this.options.cwd, mcpServers },
-          rpcOptions,
+    const maxAttempts = this.options.enableAgyLifecycleHooks === true ? 2 : 1
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      await this.initialize(signal)
+      const connection = this.connection
+      if (connection === undefined) throw new Error('ACP connection is not started')
+      assertBoundAgent(binding, connection.agentInfo, connection.protocolVersion)
+      const caps = connection.agentCapabilities
+      const mcpServers = this.mcpLease?.servers ?? []
+      const rpcOptions = signal === undefined ? {} : { signal }
+      this.replayHandler = onReplay
+      this.restoringSessionId = binding.agentSessionId
+      // A cancelled runtime may retain its last controls for passive display.
+      // Only this load's response or same-session updates can confirm a switch.
+      if (binding.requireFreshConfig) this.configSnapshot = undefined
+      let outcome: 'resumed' | 'loaded'
+      try {
+        if (caps?.sessionCapabilities?.resume != null) {
+          const response = await connection.resumeSession(
+            binding.agentSessionId,
+            { cwd: this.options.cwd, mcpServers },
+            rpcOptions,
+          )
+          this.applySessionSnapshot(response)
+          this.sessionId = binding.agentSessionId
+          outcome = 'resumed'
+        } else {
+          if (caps?.loadSession !== true) {
+            throw new Error('ACP agent does not advertise session/resume or session/load')
+          }
+          const response = await connection.loadSession(
+            binding.agentSessionId,
+            { cwd: this.options.cwd, mcpServers },
+            rpcOptions,
+          )
+          this.applySessionSnapshot(response)
+          this.sessionId = binding.agentSessionId
+          outcome = 'loaded'
+        }
+      } finally {
+        this.replayHandler = undefined
+        this.restoringSessionId = undefined
+      }
+      if (
+        attempt < maxAttempts &&
+        outcome === 'resumed' &&
+        !hasAcpModelConfigOption(this.configSnapshot) &&
+        signal?.aborted !== true
+      ) {
+        this.options.onProcessWarn?.(
+          'Antigravity ACP cold resume returned no model options (likely transient loadCodeAssist EOF); retrying once with a fresh process',
         )
-        this.applySessionSnapshot(response)
-        this.sessionId = binding.agentSessionId
-        return 'resumed'
+        await this.close()
+        await waitForReconnect(signal, 300)
+        continue
       }
-      if (caps?.loadSession !== true) {
-        throw new Error('ACP agent does not advertise session/resume or session/load')
-      }
-      const response = await connection.loadSession(
-        binding.agentSessionId,
-        { cwd: this.options.cwd, mcpServers },
-        rpcOptions,
-      )
-      this.applySessionSnapshot(response)
-      this.sessionId = binding.agentSessionId
-      return 'loaded'
-    } finally {
-      this.replayHandler = undefined
-      this.restoringSessionId = undefined
+      return outcome
     }
+    return 'resumed'
   }
 
   /**
@@ -1086,9 +1265,10 @@ export class AcpSessionRuntime {
         remoteTurnMayHaveStarted = false
         this.wirePromptActive = true
         try {
+          const skipContextPrefix = promptOptions.skipContextPrefix === true
           const context: acp.ContentBlock[] = []
           const instructions = this.mcpLease?.instructions ?? null
-          const instructionsChanged = this.deliveredMcpInstructions !== instructions
+          const instructionsChanged = !skipContextPrefix && this.deliveredMcpInstructions !== instructions
           if (instructionsChanged)
             context.push({
               type: 'text',
@@ -1098,7 +1278,13 @@ export class AcpSessionRuntime {
               ),
             })
           const candidate = this.beginModelProjection(wireContent, projection)
-          const blocks = [...context, ...candidate.content]
+          let blocks = [...context, ...candidate.content]
+          if (this.agyPayloadStore !== undefined) {
+            const externalized = await this.agyPayloadStore.externalizePromptBlocks(blocks)
+            blocks = externalized.blocks
+            this.emitAgyPayloadExternalized('prompt', externalized.items)
+          }
+          this.agyHookBridge?.onPromptStarted()
           const response = await connection.prompt(
             sessionId,
             blocks,
@@ -1125,14 +1311,16 @@ export class AcpSessionRuntime {
                   this.sessionId !== sessionId
                 )
                   throw new AcpPromptNotDispatchedError()
-                const reasons = this.policyFeedback
-                  .filter((note) => note.sessionId === sessionId && note.feedback.isCurrentOwner())
-                  .map((note): acp.ContentBlock => ({
-                    type: 'text',
-                    text: generatedContextBlock(note.feedback.text),
-                  }))
-                blocks.splice(context.length, 0, ...reasons)
-                this.policyFeedback.length = 0
+                if (!skipContextPrefix) {
+                  const reasons = this.policyFeedback
+                    .filter((note) => note.sessionId === sessionId && note.feedback.isCurrentOwner())
+                    .map((note): acp.ContentBlock => ({
+                      type: 'text',
+                      text: generatedContextBlock(note.feedback.text),
+                    }))
+                  blocks.splice(context.length, 0, ...reasons)
+                  this.policyFeedback.length = 0
+                }
                 remoteTurnMayHaveStarted = true
                 if (instructionsChanged) this.deliveredMcpInstructions = undefined
               },
@@ -1140,7 +1328,7 @@ export class AcpSessionRuntime {
           )
           if (response.stopReason === 'end_turn' && !setupSignal.aborted && this.connection === connection) {
             candidate.confirm()
-            this.deliveredMcpInstructions = instructions
+            if (!skipContextPrefix) this.deliveredMcpInstructions = instructions
           } else this.modelProjection = undefined
           return response
         } catch (error) {
@@ -1214,6 +1402,7 @@ export class AcpSessionRuntime {
         throw error
       } finally {
         this.wirePromptActive = false
+        this.agyHookBridge?.onPromptEnded()
         signal?.removeEventListener('abort', onAbort)
         if (adoptedTurn !== undefined) this.releaseAgentTurn(connection, sessionId, adoptedTurn)
         void this.ensureQwenTasks()?.refresh()
@@ -1415,6 +1604,8 @@ export class AcpSessionRuntime {
     this.policyFeedback.length = 0
     this.modelProjection = undefined
     this.deliveredMcpInstructions = undefined
+    this.agyLifecycleHooksActive = false
+    this.agyHookBridge?.close()
     this.promptAbort?.abort(new Error('ACP session runtime closed'))
     for (const turn of this.agentTurns) turn.end({ error: new AcpAgentTurnOutcomeError('missing-terminal') })
     this.agentTurns = []
@@ -1437,7 +1628,8 @@ export class AcpSessionRuntime {
             this.cancelGraceMs,
           )
     const connectionClose = connection?.close()
-    const results = await Promise.allSettled([leaseClose, connectionClose, launch?.close?.()])
+    const payloadStoreClose = this.agyPayloadStore?.close()
+    const results = await Promise.allSettled([leaseClose, connectionClose, launch?.close?.(), payloadStoreClose])
     // A close request does not prove the Agent's private work has stopped.
     // Release native job waiters only after cleanup reports its actual result.
     qwenTasks?.close(connection?.isCleanupConfirmed === true)
@@ -1473,6 +1665,7 @@ export class AcpSessionRuntime {
         this.currentMode = undefined
         this.modeSnapshot = undefined
         this.usageSnapshot = undefined
+        this.availableCommandsSnapshot = undefined
       }
     }
     if (this.connectionAbort === connectionAbort) this.connectionAbort = undefined
@@ -1499,7 +1692,14 @@ export class AcpSessionRuntime {
       generation,
       connection,
       connectionAbort,
-      updates: new Map<string, { configOptions?: acp.SessionConfigOption[]; currentModeId?: string }>(),
+      updates: new Map<
+        string,
+        {
+          configOptions?: acp.SessionConfigOption[]
+          currentModeId?: string
+          availableCommands?: readonly acp.AvailableCommand[]
+        }
+      >(),
     }
     this.sessionCreation = creation
     try {
@@ -1518,6 +1718,7 @@ export class AcpSessionRuntime {
       const staged = creation.updates.get(session.sessionId)
       if (staged?.configOptions !== undefined) this.configSnapshot = staged.configOptions
       if (staged?.currentModeId !== undefined) this.currentMode = staged.currentModeId
+      if (staged?.availableCommands !== undefined) this.availableCommandsSnapshot = staged.availableCommands
       this.applySessionSnapshot(session)
       this.sessionId = session.sessionId
       this.deliveredMcpInstructions = null
@@ -1550,7 +1751,12 @@ export class AcpSessionRuntime {
     )
       return
     const update = notification.update
-    if (update.sessionUpdate !== 'config_option_update' && update.sessionUpdate !== 'current_mode_update') return
+    if (
+      update.sessionUpdate !== 'config_option_update' &&
+      update.sessionUpdate !== 'current_mode_update' &&
+      update.sessionUpdate !== 'available_commands_update'
+    )
+      return
     let staged = creation.updates.get(notification.sessionId)
     if (staged === undefined) {
       if (creation.updates.size >= 32) return
@@ -1559,6 +1765,8 @@ export class AcpSessionRuntime {
     if (update.sessionUpdate === 'config_option_update') {
       const configOptions = acpConfigOptionsSnapshot(update.configOptions)
       if (configOptions !== undefined) staged.configOptions = configOptions
+    } else if (update.sessionUpdate === 'available_commands_update') {
+      if (Array.isArray(update.availableCommands)) staged.availableCommands = update.availableCommands
     } else {
       if (update.currentModeId.length > ACP_CONFIG_IDENTIFIER_MAX) return
       staged.currentModeId = update.currentModeId
@@ -1576,18 +1784,34 @@ export class AcpSessionRuntime {
     const setupSignal =
       signal === undefined ? connectionAbort.signal : AbortSignal.any([signal, connectionAbort.signal])
     const policyAtLaunch = this.options.hasAgyPreToolPolicy?.() === true
+    const lifecycleHooksEnabled = this.options.enableAgyLifecycleHooks === true
+    if ((lifecycleHooksEnabled && this.agyHookBridge === undefined) || this.agyHookBridge?.closed) {
+      this.agyHookBridge = this.createAgyHookBridge()
+    }
+    if ((this.options.enableAgyPayloadStore === true || lifecycleHooksEnabled) && this.agyPayloadStore?.closed) {
+      this.agyPayloadStore = new AgySessionPayloadStore(this.options.agyPayloadStoreOptions)
+    }
+    const preToolHandler = policyAtLaunch
+      ? (input: AgyPreToolUseInput, transportSignal: AbortSignal) =>
+          this.handleAgyPreToolUse(input, AbortSignal.any([connectionAbort.signal, transportSignal]))
+      : undefined
+    const lifecycleHandler =
+      lifecycleHooksEnabled && this.agyHookBridge !== undefined
+        ? (event: AgyHookEventInput, transportSignal: AbortSignal) =>
+            this.agyHookBridge?.handleHookEvent(event, AbortSignal.any([connectionAbort.signal, transportSignal])) ??
+            Promise.resolve(HOOK_PASSTHROUGH)
+        : undefined
     const launch = await this.options.prepareLaunch(
       this.options.config,
       this.options.cwd,
-      policyAtLaunch
-        ? (input, transportSignal) =>
-            this.handleAgyPreToolUse(input, AbortSignal.any([connectionAbort.signal, transportSignal]))
-        : undefined,
+      preToolHandler,
+      lifecycleHandler,
     )
     try {
       setupSignal.throwIfAborted()
       this.launch = launch
       this.preToolPolicyAtLaunch = policyAtLaunch
+      this.agyLifecycleHooksActive = lifecycleHooksEnabled && typeof launch?.spawnPlan?.socketPath === 'string'
       await this.startPreparedConnection(starting, setupSignal, launch)
     } catch (error) {
       if (this.launch === launch) this.launch = undefined
@@ -1800,6 +2024,12 @@ export class AcpSessionRuntime {
       notification.sessionId === this.sessionId &&
       (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
     ) {
+      if (
+        update.sessionUpdate === 'tool_call_update' &&
+        (update.status === 'completed' || update.status === 'failed')
+      ) {
+        this.agyHookBridge?.notifyBackgroundActivity()
+      }
       // Keep permission enrichment prompt- and session-scoped. Agents stream
       // tool arguments before requesting permission, so the map is cleared at
       // every turn boundary and can never authorize data from another turn.
@@ -1840,6 +2070,9 @@ export class AcpSessionRuntime {
           ? {}
           : { cost: cost === null ? null : { amount: cost.amount, currency: cost.currency } }),
       }
+    }
+    if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+      this.availableCommandsSnapshot = update.availableCommands
     }
   }
 

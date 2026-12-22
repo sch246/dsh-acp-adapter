@@ -18,6 +18,8 @@ export interface AcpSpawnPlanView {
   readonly argv: readonly string[]
   /** Profile 显式环境覆盖；宿主会把它合并到已清理的父环境。 */
   readonly env: Record<string, string>
+  /** Optional hook bridge socket path when lifecycle hooks are attached. */
+  readonly socketPath?: string
 }
 
 /** 一条 ACP agent 子进程的结构化 spawn 规格。 */

@@ -410,7 +410,7 @@ export class ExternalSubagentProjector {
   constructor(
     private readonly persistence: Pick<SessionPersistence, 'create' | 'open'>,
     private readonly sidecar: Pick<AcpSidecar, 'upsertActivity'> &
-      Partial<Pick<AcpSidecar, 'listProjectedSubagentActivities'>>,
+      Partial<Pick<AcpSidecar, 'listProjectedSubagentActivities' | 'hasLiveSubagentChild'>>,
     private readonly publishChild?: (header: SessionHeader, label: string) => Promise<void>,
   ) {}
 
@@ -493,6 +493,9 @@ export class ExternalSubagentProjector {
     let repaired = 0
     let conflicted = 0
     for (const row of rows) {
+      if (this.sidecar.hasLiveSubagentChild?.(row.dshSessionId)) {
+        continue
+      }
       const stored = storedProjection(row)
       if (stored === undefined) {
         // Historical projections follow the host migration policy. Never

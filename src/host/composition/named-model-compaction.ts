@@ -180,7 +180,7 @@ export function installNamedModelCompaction(
             acpModelSelection(target.model).kind === 'declared-model' &&
             canSwitch(target.provider) &&
             preset === ctx.agentPresets.composedPreset(agent.ctx) &&
-            ['standard', 'cordis', 'ptc', 'minimal', 'acp-adapter'].includes(preset ?? '')
+            ['standard', 'cordis', 'ptc', 'minimal', 'acp-adapter', 'acp-minimal'].includes(preset ?? '')
           steps.begin(
             signal,
             agent,

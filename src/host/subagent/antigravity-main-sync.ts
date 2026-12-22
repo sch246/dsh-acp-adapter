@@ -1,0 +1,787 @@
+/// <reference types="node" />
+/**
+ * Reverse incremental synchronizer for Antigravity (`agy`) MAIN sessions.
+ *
+ * Watches a bound AGY main conversation's `transcript.jsonl` against a durable
+ * `step_index` watermark so that:
+ *   1. AGY automatic/manual compaction (`type: "CHECKPOINT"`) is projected cleanly
+ *      into DSH main session history (even when triggered mid-turn or externally).
+ *   2. Independent chats performed directly in `agy` CLI outside DSH
+ *      (`USER_INPUT` + `PLANNER_RESPONSE` + tool calls/results beyond the watermark)
+ *      are projected cleanly and idempotently back into the DSH main session.
+ *   3. Turns owned and already rendered by DSH itself simply advance the watermark
+ *      (while still projecting any `CHECKPOINT` steps that occurred inside the turn),
+ *      preventing duplicate projection.
+ */
+import { existsSync } from 'node:fs'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { AssistantStreamAccumulator, type AssistantMessage } from '@deepseek-ai/dsh-llm'
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { redactSecretText } from '../../domain/observability/redaction.ts'
+import type { AcpSidecar } from '../../persistence/sidecar.ts'
+import type { NormalizedAgyStep } from './antigravity-live-writer.ts'
+
+type AssistantContentBlock = AssistantMessage['content'][number]
+import {
+  SafeJsonlTailer,
+  normalizeAgyTranscriptSteps,
+  resolveAgyBrainRoot,
+  resolveAgyFullTranscriptPath,
+  resolveAgyTranscriptPath,
+} from './antigravity-watcher.ts'
+
+function unquoteTranscriptArg(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  const trimmed = raw.trim()
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    trimmed === 'true' ||
+    trimmed === 'false' ||
+    trimmed === 'null' ||
+    /^-?\d+(?:\.\d+)?$/.test(trimmed)
+  ) {
+    try {
+      return JSON.parse(trimmed) as unknown
+    } catch {
+      return raw
+    }
+  }
+  return raw
+}
+
+function unquoteTranscriptArgs(args: unknown): Record<string, unknown> {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return {}
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    out[key] = unquoteTranscriptArg(value)
+  }
+  return out
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const IN_PROGRESS_STATUSES = new Set(['PENDING', 'RUNNING', 'IN_PROGRESS', 'QUEUED'])
+const MAX_TEXT_CHARS = 64_000
+const MAX_TOOL_OUTPUT_CHARS = 32_000
+const CHECKPOINT_PREVIEW_CHARS = 2_000
+const SYNC_POLL_MS = 5_000
+
+export type ProjectableMainSegment =
+  | { readonly kind: 'checkpoint'; readonly step: NormalizedAgyStep; readonly lastStepIndex: number }
+  | {
+      readonly kind: 'external-turn'
+      readonly steps: readonly NormalizedAgyStep[]
+      readonly settled: boolean
+      readonly lastStepIndex: number
+    }
+
+export interface MainSyncResult {
+  readonly checkpoints: number
+  readonly externalTurns: number
+  readonly watermark: number
+}
+
+export interface SessionStoreLike {
+  get(id: SessionId): Session | undefined
+  flush?(session: Session): Promise<void>
+}
+
+export interface AntigravityMainTranscriptSyncDeps {
+  readonly sidecar?: AcpSidecar
+  readonly sessions?: SessionStoreLike
+  readonly getSessions?: () => SessionStoreLike | undefined
+  readonly isSessionBusy?: (dshSessionId: string) => boolean
+  readonly profileId?: string
+  readonly brainRoot?: string
+  readonly log?: (message: string) => void
+}
+
+function bounded(text: unknown, limit = MAX_TEXT_CHARS): string {
+  if (typeof text !== 'string') return ''
+  const cleaned = redactSecretText(text)
+  return cleaned.length <= limit ? cleaned : `${cleaned.slice(0, limit)}… [truncated]`
+}
+
+function cleanToolOutput(rawContent: unknown): string {
+  if (typeof rawContent !== 'string') return ''
+  const lines = rawContent.split(/\r?\n/)
+  let start = 0
+  while (start < lines.length && /^(?:Created At|Completed At):\s+/i.test(lines[start]!)) {
+    start += 1
+  }
+  const stripped = lines.slice(start).join('\n').trim()
+  return bounded(stripped || rawContent.trim(), MAX_TOOL_OUTPUT_CHARS)
+}
+
+function isStepPending(step: NormalizedAgyStep): boolean {
+  return typeof step.status === 'string' && IN_PROGRESS_STATUSES.has(step.status.toUpperCase())
+}
+
+/** Determine the highest step_index already present in DSH session's `:agy-ext:` events. */
+function existingExtStepInfo(session: Session) {
+  const seenIds = new Set<string>()
+  let maxStepIndex = -1
+  let maxTurn = 0
+  let turnOpen = false
+  let lastTurnStartSeq = -1
+  let lastTurnEndSeq = -1
+  const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+  for (const ev of events) {
+    const raw = ev as {
+      type?: string
+      seq?: number
+      data?: { turn?: unknown; id?: unknown; message?: { id?: unknown } }
+    }
+    if (raw?.type === 'turn/start') {
+      const t = Number(raw.data?.turn ?? 0)
+      if (Number.isInteger(t) && t > maxTurn) maxTurn = t
+      if (typeof raw.seq === 'number') lastTurnStartSeq = raw.seq
+    } else if (raw?.type === 'turn/end') {
+      if (typeof raw.seq === 'number') lastTurnEndSeq = raw.seq
+    }
+    const id = String(raw?.data?.id ?? raw?.data?.message?.id ?? '')
+    if (id.includes(':agy-ext:')) {
+      seenIds.add(id)
+      const m = id.match(/:agy-ext:(?:checkpoint|user|asst|toolres):s(\d+)$/)
+      if (m) {
+        const n = Number(m[1])
+        if (Number.isInteger(n) && n > maxStepIndex) maxStepIndex = n
+      }
+    }
+  }
+  turnOpen = lastTurnStartSeq >= 0 && lastTurnEndSeq < lastTurnStartSeq
+  return { seenIds, maxStepIndex, maxTurn, turnOpen }
+}
+
+function buildCheckpointNoticeText(stepObj: NormalizedAgyStep): string {
+  const raw = typeof stepObj.content === 'string' ? stepObj.content.trim() : ''
+  const preview = raw.length > 0 ? bounded(raw, CHECKPOINT_PREVIEW_CHARS) : ''
+  const parts = [
+    `[Antigravity 上下文压缩 CHECKPOINT #${String(stepObj.stepIndex)}]`,
+    'Antigravity 会话已在底层触发上下文压缩并生成新检查点，后续推理将基于压缩摘要继续。',
+  ]
+  if (preview.length > 0) {
+    parts.push('', preview)
+  }
+  return parts.join('\n')
+}
+
+function buildMainAssistantPayload(
+  dshSessionId: string,
+  stepObj: NormalizedAgyStep,
+  turn: number,
+  step: number,
+  nowMs: number,
+  providerId: string,
+) {
+  const blocks: AssistantContentBlock[] = []
+  const stream = new AssistantStreamAccumulator()
+  let blockIdx = 0
+
+  const thinking = typeof stepObj.thinking === 'string' ? stepObj.thinking.trim() : ''
+  if (thinking.length > 0) {
+    const safe = bounded(thinking, MAX_TEXT_CHARS)
+    blocks.push({ type: 'reasoning', text: safe })
+    stream.push({ time: nowMs, chunk: { type: 'block-start', index: blockIdx, blockType: 'reasoning' } })
+    stream.push({ time: nowMs, chunk: { type: 'reasoning-delta', index: blockIdx, text: safe } })
+    stream.push({
+      time: nowMs,
+      chunk: { type: 'block-end', index: blockIdx, block: { type: 'reasoning', text: safe } },
+    })
+    blockIdx += 1
+  }
+
+  const text = typeof stepObj.content === 'string' ? stepObj.content.trim() : ''
+  if (text.length > 0) {
+    const safe = bounded(text, MAX_TEXT_CHARS)
+    blocks.push({ type: 'text', text: safe })
+    stream.push({ time: nowMs, chunk: { type: 'block-start', index: blockIdx, blockType: 'text' } })
+    stream.push({ time: nowMs, chunk: { type: 'text-delta', index: blockIdx, text: safe } })
+    stream.push({
+      time: nowMs,
+      chunk: { type: 'block-end', index: blockIdx, block: { type: 'text', text: safe } },
+    })
+    blockIdx += 1
+  }
+
+  const calls: Array<{ callId: ToolCallId; name: string; argumentsJson: string }> = []
+  for (let i = 0; i < stepObj.toolCalls.length; i += 1) {
+    const tc = stepObj.toolCalls[i]!
+    const callId = ToolCallId(`agy-ext:s${stepObj.stepIndex}:c${i}`)
+    const argsObj = unquoteTranscriptArgs(tc.args)
+    const argsJson = JSON.stringify(argsObj)
+    const block = { type: 'tool-call' as const, id: callId, name: tc.name, arguments: argsJson }
+    blocks.push(block)
+    stream.push({ time: nowMs, chunk: { type: 'block-start', index: blockIdx, blockType: 'tool-call' } })
+    stream.push({
+      time: nowMs,
+      chunk: { type: 'tool-call-delta', index: blockIdx, id: callId, name: tc.name, argumentsDelta: argsJson },
+    })
+    stream.push({ time: nowMs, chunk: { type: 'block-end', index: blockIdx, block } })
+    blockIdx += 1
+    calls.push({ callId, name: tc.name, argumentsJson: argsJson })
+  }
+
+  if (blocks.length === 0) {
+    blocks.push({ type: 'text', text: ' ' })
+    stream.push({ time: nowMs, chunk: { type: 'block-start', index: blockIdx, blockType: 'text' } })
+    stream.push({ time: nowMs, chunk: { type: 'text-delta', index: blockIdx, text: ' ' } })
+    stream.push({ time: nowMs, chunk: { type: 'block-end', index: blockIdx, block: { type: 'text', text: ' ' } } })
+    blockIdx += 1
+  }
+
+  const usage =
+    typeof stepObj.inputTokens === 'number' &&
+    Number.isFinite(stepObj.inputTokens) &&
+    typeof stepObj.outputTokens === 'number' &&
+    Number.isFinite(stepObj.outputTokens)
+      ? {
+          inputTokens: Math.max(0, Math.round(stepObj.inputTokens)),
+          outputTokens: Math.max(0, Math.round(stepObj.outputTokens)),
+          ...(typeof stepObj.cacheReadTokens === 'number' &&
+          Number.isFinite(stepObj.cacheReadTokens) &&
+          stepObj.cacheReadTokens > 0
+            ? { cacheReadTokens: Math.round(stepObj.cacheReadTokens) }
+            : {}),
+        }
+      : undefined
+  if (usage !== undefined) {
+    stream.push({ time: nowMs, chunk: { type: 'usage', usage } })
+  }
+  stream.push({
+    time: nowMs,
+    chunk: { type: 'finish', reason: { kind: calls.length > 0 ? 'tool-calls' : 'stop' } },
+  })
+
+  const modelId =
+    typeof stepObj.model === 'string' && stepObj.model.length > 0
+      ? redactSecretText(stepObj.model)
+      : 'antigravity-external'
+  const message = {
+    id: MessageId(`${dshSessionId}:agy-ext:asst:s${stepObj.stepIndex}`),
+    role: 'assistant' as const,
+    content: blocks,
+    source: {
+      kind: 'model' as const,
+      provider: providerId,
+      model: modelId,
+    },
+  }
+  return {
+    eventData: {
+      turn,
+      step,
+      message,
+      ...(usage === undefined ? {} : { usage }),
+      stream: [...stream.snapshot()],
+    },
+    calls,
+  }
+}
+
+/**
+ * Group transcript steps beyond `watermark` into ordered projectable segments:
+ *   - `{ kind: 'checkpoint', step }`
+ *   - `{ kind: 'external-turn', steps, settled, lastStepIndex }`
+ */
+export function collectProjectableMainSegments(
+  steps: readonly NormalizedAgyStep[],
+  watermark: number,
+): ProjectableMainSegment[] {
+  const newer = steps.filter((s) => s.stepIndex > watermark)
+  if (newer.length === 0) return []
+
+  const segments: ProjectableMainSegment[] = []
+  let currentTurn: { steps: NormalizedAgyStep[] } | null = null
+
+  const finalizeTurn = (isEndOfList: boolean) => {
+    if (!currentTurn) return
+    const last = currentTurn.steps[currentTurn.steps.length - 1]!
+    const hasAssistant = currentTurn.steps.some(
+      (s) => s.type === 'PLANNER_RESPONSE' && String(s.status ?? 'DONE').toUpperCase() === 'DONE',
+    )
+    const settled =
+      !isEndOfList ||
+      (hasAssistant &&
+        !isStepPending(last) &&
+        last.type === 'PLANNER_RESPONSE' &&
+        String(last.status ?? 'DONE').toUpperCase() === 'DONE' &&
+        last.toolCalls.length === 0)
+    segments.push({
+      kind: 'external-turn',
+      steps: currentTurn.steps,
+      settled,
+      lastStepIndex: last.stepIndex,
+    })
+    currentTurn = null
+  }
+
+  for (let i = 0; i < newer.length; i += 1) {
+    const s = newer[i]!
+    if (s.type === 'CHECKPOINT') {
+      if (!isStepPending(s)) {
+        finalizeTurn(false)
+        segments.push({ kind: 'checkpoint', step: s, lastStepIndex: s.stepIndex })
+      }
+      continue
+    }
+    if (s.type === 'USER_INPUT') {
+      finalizeTurn(false)
+      currentTurn = { steps: [s] }
+      continue
+    }
+    if (currentTurn !== null) {
+      currentTurn.steps.push(s)
+      continue
+    }
+    if (s.type === 'PLANNER_RESPONSE' || s.type === 'GENERIC') {
+      currentTurn = { steps: [s] }
+    }
+  }
+  finalizeTurn(true)
+  return segments
+}
+
+export class AntigravityMainTranscriptSync {
+  private readonly sidecar: AcpSidecar | undefined
+  private readonly sessions: SessionStoreLike | undefined
+  private readonly getSessions: (() => SessionStoreLike | undefined) | undefined
+  private readonly isSessionBusy: (dshSessionId: string) => boolean
+  private readonly profileId: string
+  private readonly brainRoot: string
+  private readonly log: ((message: string) => void) | undefined
+  private readonly watched = new Map<
+    string,
+    { readonly dshSessionId: string; readonly acpSessionId: string; readonly tailer: SafeJsonlTailer }
+  >()
+  private readonly memoryWatermarks = new Map<string, { acpSessionId: string; lastSyncedStepIndex: number }>()
+  private readonly queues = new Map<string, Promise<MainSyncResult>>()
+  private timer: ReturnType<typeof setInterval> | undefined
+  private polling = false
+  private disposed = false
+
+  constructor(deps: AntigravityMainTranscriptSyncDeps) {
+    this.sidecar = deps.sidecar
+    this.sessions = deps.sessions
+    this.getSessions = deps.getSessions
+    this.isSessionBusy = deps.isSessionBusy ?? (() => false)
+    this.profileId = deps.profileId ?? 'antigravity'
+    this.brainRoot = deps.brainRoot ?? resolveAgyBrainRoot()
+    this.log = deps.log
+  }
+
+  private sessionStore(): SessionStoreLike | undefined {
+    return this.sessions ?? this.getSessions?.()
+  }
+
+  private enqueue(dshSessionId: string, task: () => Promise<MainSyncResult>): Promise<MainSyncResult> {
+    if (this.disposed) return Promise.resolve({ checkpoints: 0, externalTurns: 0, watermark: -1 })
+    const prev = this.queues.get(dshSessionId) ?? Promise.resolve()
+    const next = prev
+      .catch(() => undefined)
+      .then(() => {
+        if (this.disposed) return { checkpoints: 0, externalTurns: 0, watermark: -1 }
+        return task()
+      })
+    this.queues.set(dshSessionId, next)
+    const cleanup = () => {
+      if (this.queues.get(dshSessionId) === next) this.queues.delete(dshSessionId)
+    }
+    void next.then(cleanup, cleanup)
+    return next
+  }
+
+  readWatermark(dshSessionId: string, acpSessionId: string): number | undefined {
+    const stored = this.sidecar?.readAgyMainSyncState?.(dshSessionId)
+    if (stored && stored.acpSessionId === acpSessionId && Number.isInteger(stored.lastSyncedStepIndex)) {
+      return stored.lastSyncedStepIndex
+    }
+    const mem = this.memoryWatermarks.get(dshSessionId)
+    if (mem && mem.acpSessionId === acpSessionId) return mem.lastSyncedStepIndex
+    return undefined
+  }
+
+  writeWatermark(dshSessionId: string, acpSessionId: string, stepIndex: number): void {
+    this.memoryWatermarks.set(dshSessionId, { acpSessionId, lastSyncedStepIndex: stepIndex })
+    try {
+      this.sidecar?.writeAgyMainSyncState?.({
+        dshSessionId,
+        acpSessionId,
+        lastSyncedStepIndex: stepIndex,
+        updatedAt: Date.now(),
+      })
+    } catch {
+      /* best effort */
+    }
+  }
+
+  private ensureTailer(dshSessionId: string, acpSessionId: string) {
+    if (typeof acpSessionId !== 'string' || !UUID_RE.test(acpSessionId)) return undefined
+    let entry = this.watched.get(dshSessionId)
+    if (!entry || entry.acpSessionId !== acpSessionId) {
+      const transcriptPath = resolveAgyTranscriptPath(acpSessionId, this.brainRoot)
+      if (!transcriptPath) return undefined
+      entry = {
+        dshSessionId,
+        acpSessionId,
+        tailer: new SafeJsonlTailer(transcriptPath, resolveAgyFullTranscriptPath(acpSessionId, this.brainRoot)),
+      }
+      this.watched.set(dshSessionId, entry)
+    }
+    return entry
+  }
+
+  watchSession(dshSessionId: string, acpSessionId: string): void {
+    if (this.disposed || !dshSessionId || !acpSessionId || !UUID_RE.test(acpSessionId)) return
+    const entry = this.ensureTailer(dshSessionId, acpSessionId)
+    if (!entry) return
+    if (this.readWatermark(dshSessionId, acpSessionId) === undefined) {
+      const { records } = entry.tailer.poll()
+      const steps = normalizeAgyTranscriptSteps(records)
+      const tip = steps.length > 0 ? steps[steps.length - 1]!.stepIndex : -1
+      this.writeWatermark(dshSessionId, acpSessionId, tip)
+    }
+    this.ensureTimer()
+  }
+
+  advanceAfterDshTurn(dshSessionId: string, acpSessionId: string): Promise<MainSyncResult> {
+    return this.enqueue(dshSessionId, async () => {
+      const entry = this.ensureTailer(dshSessionId, acpSessionId)
+      if (!entry) return { checkpoints: 0, externalTurns: 0, watermark: -1 }
+      const { records } = entry.tailer.poll()
+      const steps = normalizeAgyTranscriptSteps(records)
+      if (steps.length === 0)
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+
+      const prevWatermark = this.readWatermark(dshSessionId, acpSessionId) ?? -1
+      const newCheckpoints = steps.filter(
+        (s) => s.stepIndex > prevWatermark && s.type === 'CHECKPOINT' && !isStepPending(s),
+      )
+      let checkpointsProjected = 0
+      if (newCheckpoints.length > 0) {
+        checkpointsProjected = await this.projectCheckpointsOnly(dshSessionId, newCheckpoints)
+      }
+      const newTip = steps[steps.length - 1]!.stepIndex
+      const nextWatermark = Math.max(prevWatermark, newTip)
+      this.writeWatermark(dshSessionId, acpSessionId, nextWatermark)
+      this.ensureTimer()
+      return { checkpoints: checkpointsProjected, externalTurns: 0, watermark: nextWatermark }
+    })
+  }
+
+  syncSession(
+    dshSessionId: string,
+    acpSessionId: string,
+    opts: { readonly ignoreBusy?: boolean; readonly syncFromStart?: boolean } = {},
+  ): Promise<MainSyncResult> {
+    return this.enqueue(dshSessionId, async () => {
+      if (!opts.ignoreBusy && this.isSessionBusy(dshSessionId)) {
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+      }
+      const entry = this.ensureTailer(dshSessionId, acpSessionId)
+      if (!entry || !existsSync(entry.tailer.filePath)) {
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+      }
+      const store = this.sessionStore()
+      if (!store)
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+      const session = store.get(SessionId(dshSessionId))
+      if (session === undefined)
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+
+      const { records } = entry.tailer.poll()
+      const steps = normalizeAgyTranscriptSteps(records)
+      if (steps.length === 0)
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+
+      const existing = existingExtStepInfo(session)
+      if (existing.turnOpen) {
+        return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
+      }
+
+      let watermark = this.readWatermark(dshSessionId, acpSessionId)
+      if (watermark === undefined) {
+        if (opts.syncFromStart === true) {
+          watermark = existing.maxStepIndex
+        } else {
+          watermark = Math.max(existing.maxStepIndex, steps[steps.length - 1]!.stepIndex)
+          this.writeWatermark(dshSessionId, acpSessionId, watermark)
+          return { checkpoints: 0, externalTurns: 0, watermark }
+        }
+      } else if (existing.maxStepIndex > watermark) {
+        watermark = existing.maxStepIndex
+      }
+
+      const segments = collectProjectableMainSegments(steps, watermark)
+      if (segments.length === 0) return { checkpoints: 0, externalTurns: 0, watermark }
+
+      let turnNum = existing.maxTurn
+      let checkpointsProjected = 0
+      let externalTurnsProjected = 0
+      let advancedWatermark = watermark
+      let appendedAny = false
+      const nowMs = Date.now()
+      const providerId = `acp-${this.profileId}`
+
+      for (const seg of segments) {
+        if (seg.kind === 'checkpoint') {
+          const msgId = `${dshSessionId}:agy-ext:checkpoint:s${seg.step.stepIndex}`
+          if (!existing.seenIds.has(msgId)) {
+            turnNum += 1
+            session.append('turn/start', { turn: turnNum })
+            session.append('step/start', { turn: turnNum, step: 1 })
+            try {
+              session.append(
+                'user/message',
+                {
+                  id: MessageId(msgId),
+                  role: 'user',
+                  content: [{ type: 'text', text: buildCheckpointNoticeText(seg.step) }],
+                  source: {
+                    kind: 'runtime-context',
+                    form: 'notice',
+                    summary: `Antigravity 上下文压缩 (CHECKPOINT #${String(seg.step.stepIndex)})`,
+                  },
+                } as never,
+                { surfaceOp: 'append' },
+              )
+              existing.seenIds.add(msgId)
+              checkpointsProjected += 1
+              appendedAny = true
+            } finally {
+              session.append('step/end', { turn: turnNum, step: 1 })
+              session.append('turn/end', { turn: turnNum, reason: { kind: 'stop' } } as never)
+            }
+          }
+          advancedWatermark = Math.max(advancedWatermark, seg.lastStepIndex)
+          continue
+        }
+
+        if (seg.kind === 'external-turn') {
+          if (!seg.settled) {
+            break
+          }
+          const hasUnprojected = seg.steps.some((st) => {
+            if (st.type === 'USER_INPUT') return !existing.seenIds.has(`${dshSessionId}:agy-ext:user:s${st.stepIndex}`)
+            if (st.type === 'PLANNER_RESPONSE' && String(st.status ?? 'DONE').toUpperCase() === 'DONE')
+              return !existing.seenIds.has(`${dshSessionId}:agy-ext:asst:s${st.stepIndex}`)
+            return false
+          })
+          if (!hasUnprojected) {
+            advancedWatermark = Math.max(advancedWatermark, seg.lastStepIndex)
+            continue
+          }
+
+          turnNum += 1
+          let stepNum = 1
+          let stepOpen = true
+          let pendingCalls: Array<{ callId: ToolCallId; name: string; argumentsJson: string }> = []
+          session.append('turn/start', { turn: turnNum })
+          session.append('step/start', { turn: turnNum, step: stepNum })
+          try {
+            for (const st of seg.steps) {
+              if (st.type === 'USER_INPUT') {
+                const msgId = `${dshSessionId}:agy-ext:user:s${st.stepIndex}`
+                if (!existing.seenIds.has(msgId)) {
+                  const text = bounded(st.content || ' ', MAX_TEXT_CHARS)
+                  session.append(
+                    'user/message',
+                    {
+                      id: MessageId(msgId),
+                      role: 'user',
+                      content: [{ type: 'text', text: text.length > 0 ? text : ' ' }],
+                      source: { kind: 'user' },
+                    },
+                    { surfaceOp: 'append' },
+                  )
+                  existing.seenIds.add(msgId)
+                  appendedAny = true
+                }
+                continue
+              }
+              if (st.type === 'PLANNER_RESPONSE') {
+                const statusUpper = String(st.status ?? 'DONE').toUpperCase()
+                if (statusUpper !== 'DONE') continue
+                const msgId = `${dshSessionId}:agy-ext:asst:s${st.stepIndex}`
+                if (!existing.seenIds.has(msgId)) {
+                  if (!stepOpen) {
+                    stepNum += 1
+                    stepOpen = true
+                    session.append('step/start', { turn: turnNum, step: stepNum })
+                  }
+                  const built = buildMainAssistantPayload(dshSessionId, st, turnNum, stepNum, nowMs, providerId)
+                  session.append('assistant/message', built.eventData as never, { surfaceOp: 'append' })
+                  existing.seenIds.add(msgId)
+                  pendingCalls = built.calls
+                  appendedAny = true
+                  if (pendingCalls.length > 0) {
+                    for (const call of pendingCalls) {
+                      session.append('tool/call', {
+                        turn: turnNum,
+                        step: stepNum,
+                        callId: call.callId,
+                        name: call.name,
+                        arguments: call.argumentsJson ?? '{}',
+                      })
+                    }
+                  } else {
+                    session.append('step/end', { turn: turnNum, step: stepNum })
+                    stepOpen = false
+                  }
+                }
+                continue
+              }
+              if (st.type === 'GENERIC' && pendingCalls.length > 0) {
+                const matched = pendingCalls.shift()!
+                const resId = `${dshSessionId}:agy-ext:toolres:s${st.stepIndex}`
+                if (!existing.seenIds.has(resId)) {
+                  const output = cleanToolOutput(st.content)
+                  session.append(
+                    'tool/result',
+                    {
+                      turn: turnNum,
+                      step: stepNum,
+                      message: {
+                        id: MessageId(resId),
+                        role: 'tool',
+                        source: { kind: 'tool', callId: matched.callId },
+                        toolCallId: matched.callId,
+                        content: [{ type: 'text', text: output.length > 0 ? output : '(no output)' }],
+                        ...(st.error ? { isError: true } : {}),
+                      },
+                    } as never,
+                    { surfaceOp: 'append' },
+                  )
+                  existing.seenIds.add(resId)
+                  appendedAny = true
+                }
+                if (pendingCalls.length === 0 && stepOpen) {
+                  session.append('step/end', { turn: turnNum, step: stepNum })
+                  stepOpen = false
+                }
+              }
+            }
+          } finally {
+            if (stepOpen) {
+              session.append('step/end', { turn: turnNum, step: stepNum })
+            }
+            session.append('turn/end', { turn: turnNum, reason: { kind: 'stop' } } as never)
+          }
+          externalTurnsProjected += 1
+          advancedWatermark = Math.max(advancedWatermark, seg.lastStepIndex)
+        }
+      }
+
+      if (appendedAny) {
+        await store.flush?.(session)
+      }
+      if (advancedWatermark > watermark) {
+        this.writeWatermark(dshSessionId, acpSessionId, advancedWatermark)
+      }
+      return {
+        checkpoints: checkpointsProjected,
+        externalTurns: externalTurnsProjected,
+        watermark: advancedWatermark,
+      }
+    })
+  }
+
+  private async projectCheckpointsOnly(
+    dshSessionId: string,
+    checkpointSteps: readonly NormalizedAgyStep[],
+  ): Promise<number> {
+    const store = this.sessionStore()
+    if (!store) return 0
+    const session = store.get(SessionId(dshSessionId))
+    if (session === undefined) return 0
+    const existing = existingExtStepInfo(session)
+    if (existing.turnOpen) return 0
+    let turnNum = existing.maxTurn
+    let count = 0
+    for (const cp of checkpointSteps) {
+      const msgId = `${dshSessionId}:agy-ext:checkpoint:s${cp.stepIndex}`
+      if (existing.seenIds.has(msgId)) continue
+      turnNum += 1
+      session.append('turn/start', { turn: turnNum })
+      session.append('step/start', { turn: turnNum, step: 1 })
+      try {
+        session.append(
+          'user/message',
+          {
+            id: MessageId(msgId),
+            role: 'user',
+            content: [{ type: 'text', text: buildCheckpointNoticeText(cp) }],
+            source: {
+              kind: 'runtime-context',
+              form: 'notice',
+              summary: `Antigravity 上下文压缩 (CHECKPOINT #${String(cp.stepIndex)})`,
+            },
+          } as never,
+          { surfaceOp: 'append' },
+        )
+        existing.seenIds.add(msgId)
+        count += 1
+      } finally {
+        session.append('step/end', { turn: turnNum, step: 1 })
+        session.append('turn/end', { turn: turnNum, reason: { kind: 'stop' } } as never)
+      }
+    }
+    if (count > 0) {
+      await store.flush?.(session)
+    }
+    return count
+  }
+
+  async bootstrapFromSidecar(): Promise<void> {
+    if (this.disposed || !this.sidecar) return
+    try {
+      const bindings = (await this.sidecar.listBindings?.()) ?? []
+      for (const entry of bindings) {
+        const binding = entry?.binding
+        if (!binding || binding.provider !== `acp-${this.profileId}`) continue
+        if (typeof binding.agentSessionId !== 'string' || !UUID_RE.test(binding.agentSessionId)) continue
+        this.watchSession(entry.dshSessionId, binding.agentSessionId)
+        await this.syncSession(entry.dshSessionId, binding.agentSessionId).catch(() => undefined)
+      }
+    } catch (error) {
+      this.log?.(
+        `dsh-acp: antigravity main transcript sync bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    this.ensureTimer()
+  }
+
+  private ensureTimer(): void {
+    if (this.disposed || this.timer !== undefined || this.watched.size === 0) return
+    this.timer = setInterval(() => {
+      void this.pollAll().catch(() => undefined)
+    }, SYNC_POLL_MS)
+    this.timer.unref?.()
+  }
+
+  async pollAll(): Promise<void> {
+    if (this.disposed || this.polling) return
+    this.polling = true
+    try {
+      for (const [dshSessionId, entry] of [...this.watched.entries()]) {
+        if (this.disposed) break
+        if (this.isSessionBusy(dshSessionId)) continue
+        if (!entry.tailer.hasFileChanged()) continue
+        await this.syncSession(dshSessionId, entry.acpSessionId).catch(() => undefined)
+      }
+    } finally {
+      this.polling = false
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.timer !== undefined) {
+      clearInterval(this.timer)
+      this.timer = undefined
+    }
+    this.watched.clear()
+    this.queues.clear()
+  }
+}

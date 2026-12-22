@@ -1142,10 +1142,23 @@ export class AcpClientConnection {
     const ownsCwd = cwd === undefined
     // devin 实测在 session/new 响应前推送 config_option_update 快照；响应缺字段时以推送兜底
     const pushedConfigOptions = new Map<string, acp.SessionConfigOption[]>()
+    const pushedAvailableCommands = new Map<string, acp.AvailableCommand[]>()
+    const availableCommandsWaiters = new Map<string, () => void>()
     const callerOnUpdate = connectionOptions.onSessionUpdate
     connectionOptions.onSessionUpdate = (notification) => {
       if (notification.update.sessionUpdate === 'config_option_update') {
         pushedConfigOptions.set(notification.sessionId, notification.update.configOptions)
+      }
+      if (
+        notification.update.sessionUpdate === 'available_commands_update' &&
+        Array.isArray(notification.update.availableCommands)
+      ) {
+        pushedAvailableCommands.set(notification.sessionId, notification.update.availableCommands)
+        const wake = availableCommandsWaiters.get(notification.sessionId)
+        if (wake !== undefined) {
+          availableCommandsWaiters.delete(notification.sessionId)
+          wake()
+        }
       }
       callerOnUpdate?.(notification)
     }
@@ -1183,6 +1196,22 @@ export class AcpClientConnection {
         throw markProbePhase(error, 'session')
       }
       const initialConfigOptions = session.configOptions ?? pushedConfigOptions.get(session.sessionId)
+      // Many ACP agents (e.g. Antigravity) push available_commands_update asynchronously
+      // right after session/new resolves; wait briefly for that notification so cold sessions
+      // have slash-command autocomplete ready before the first turn.
+      if (!pushedAvailableCommands.has(session.sessionId)) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            availableCommandsWaiters.delete(session.sessionId)
+            resolve()
+          }, 400)
+          availableCommandsWaiters.set(session.sessionId, () => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
+      }
+      const initialAvailableCommands = pushedAvailableCommands.get(session.sessionId)
       let modelConfigOptions: Record<string, readonly acp.SessionConfigOption[]> | undefined
       // Qwen Code and CodeBuddy expose model-specific reasoning choices. Their
       // initialize identity also enables discovery for manually configured profiles.
@@ -1219,6 +1248,7 @@ export class AcpClientConnection {
         authMethods: init.authMethods ?? [],
         modes: session.modes,
         configOptions: initialConfigOptions,
+        ...(initialAvailableCommands === undefined ? {} : { availableCommands: initialAvailableCommands }),
         ...(modelConfigOptions === undefined ? {} : { modelConfigOptions }),
         stderrTail: conn.stderrLines(),
       }

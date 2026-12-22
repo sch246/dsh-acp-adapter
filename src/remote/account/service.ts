@@ -11,6 +11,8 @@ import { hasAccountFields } from './fields.ts'
 
 const EMPTY = { checkedAt: null, plan: null, credits: null, windows: [] } as const
 const UNSUPPORTED: AcpAccountUsageView = { ...EMPTY, provider: null, status: 'unsupported' }
+const AGY_CLI_FRESH_MS = 45_000
+const AGY_CLI_STALE_MS = 10 * 60_000
 
 interface AccountEntry {
   key: string
@@ -24,12 +26,51 @@ export class AccountUsageService {
   private readonly entries = new Map<string, AccountEntry>()
   private closed = false
   private readonly inFlight = new Set<Promise<AcpAccountUsageView>>()
+  private warmupTimer: ReturnType<typeof setTimeout> | undefined
   constructor(
     private readonly subprocess: SubprocessSeamResolution,
     private readonly profiles: () => ReadonlyMap<string, AcpAgentConfig>,
     private readonly platform: string = process.platform,
     private readonly generations?: () => Readonly<Record<string, string>>,
-  ) {}
+  ) {
+    if (this.platform !== 'darwin') {
+      this.warmupTimer = setTimeout(() => {
+        this.warmupTimer = undefined
+        if (this.closed) return
+        for (const [id, profile] of this.profiles()) {
+          if (accountUsageProvider(id, profile, this.platform, process.env) === 'antigravity') {
+            void this.read(id, false).catch(() => {})
+          }
+        }
+      }, 2_000)
+      this.warmupTimer.unref?.()
+    }
+  }
+
+  private startQuery(
+    id: string,
+    profile: AcpAgentConfig,
+    provider: AcpAccountProvider,
+    settled: AccountEntry,
+    key: (agent: string, profile: AcpAgentConfig, versions?: Readonly<Record<string, string>>) => string,
+  ): Promise<AcpAccountUsageView> {
+    const operation = this.query(profile, provider, settled.stop.signal)
+      .then((value) => {
+        const current = this.profiles().get(id)
+        if (settled.stop.signal.aborted || !current || key(id, current, this.generations?.()) !== settled.key)
+          return UNSUPPORTED
+        // Keep last good quota snapshot if a background refresh transiently fails.
+        if (value.status === 'ready' || !settled.value || settled.value.status !== 'ready') settled.value = value
+        return settled.value ?? value
+      })
+      .finally(() => {
+        this.inFlight.delete(operation)
+        delete settled.pending
+      })
+    this.inFlight.add(operation)
+    settled.pending = operation
+    return operation
+  }
 
   async read(id: string, refresh: boolean): Promise<AcpAccountUsageView> {
     const profiles = this.profiles()
@@ -49,38 +90,38 @@ export class AccountUsageService {
     if (!provider) return UNSUPPORTED
     if (!this.subprocess.ok || this.subprocess.seam.localExecution !== true) return { ...UNSUPPORTED, provider }
     const seam = this.subprocess.seam
-    if (provider === 'antigravity' && (this.platform !== 'darwin' || !seam.spawnTerminal))
+    if (provider === 'antigravity' && this.platform === 'darwin' && !seam.spawnTerminal && !seam.spawn)
       return { ...UNSUPPORTED, provider }
     let entry = this.entries.get(id)
     if (!entry) {
       entry = { key: key(id, profile), stop: new AbortController() }
       this.entries.set(id, entry)
     }
+    // Non-darwin Antigravity uses `agy usage --json` (~7-8s cold CLI boot):
+    // serve cached ready snapshots immediately with stale-while-revalidate so opening the panel never blocks.
+    if (provider === 'antigravity' && this.platform !== 'darwin' && entry.value?.status === 'ready') {
+      const age = Date.now() - (entry.value.checkedAt ?? 0)
+      if (age < AGY_CLI_FRESH_MS) return entry.value
+      if (age < AGY_CLI_STALE_MS) {
+        if (!entry.pending) void this.startQuery(id, profile, provider, entry, key).catch(() => {})
+        return entry.value
+      }
+    }
     if (entry.pending) return await entry.pending
     if (!refresh) {
       if (entry.value && Date.now() - (entry.value.checkedAt ?? 0) < 60_000) return entry.value
-      if (provider === 'antigravity') return entry.value ?? { ...EMPTY, status: 'available', provider }
+      if (provider === 'antigravity' && this.platform === 'darwin')
+        return entry.value ?? { ...EMPTY, status: 'available', provider }
     }
-    const settled = entry
-    const operation = this.query(profile, provider, entry.stop.signal)
-      .then((value) => {
-        const current = this.profiles().get(id)
-        if (settled.stop.signal.aborted || !current || key(id, current, this.generations?.()) !== settled.key)
-          return UNSUPPORTED
-        settled.value = value
-        return value
-      })
-      .finally(() => {
-        this.inFlight.delete(operation)
-        delete settled.pending
-      })
-    this.inFlight.add(operation)
-    entry.pending = operation
-    return await operation
+    return await this.startQuery(id, profile, provider, entry, key)
   }
 
   async close(): Promise<void> {
     this.closed = true
+    if (this.warmupTimer) {
+      clearTimeout(this.warmupTimer)
+      this.warmupTimer = undefined
+    }
     const entries = [...this.entries.values()]
     this.entries.clear()
     for (const entry of entries) entry.stop.abort()
@@ -97,7 +138,7 @@ export class AccountUsageService {
     try {
       const fields =
         provider === 'antigravity'
-          ? await readAntigravityAccount(this.subprocess.seam, profile, signal)
+          ? await readAntigravityAccount(this.subprocess.seam, profile, signal, this.platform)
           : await readAccountCli(this.subprocess.seam, profile, provider, signal)
       lifetime.throwIfAborted()
       if (fields.signInRequired) return { ...EMPTY, provider, status: 'signin-required', checkedAt: Date.now() }

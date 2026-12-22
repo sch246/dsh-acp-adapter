@@ -138,6 +138,7 @@ export interface AcpProbeCacheEntry {
         /** Bounded session-scoped configuration snapshot used for exact model resolution. */
         readonly modes?: acp.SessionModeState
         readonly configOptions: readonly acp.SessionConfigOption[] | undefined
+        readonly availableCommands?: readonly acp.AvailableCommand[] | undefined
         /** Model-scoped snapshots for Agents whose reasoning
          * catalogue changes when the selected model changes. */
         readonly modelConfigOptions?: Readonly<Record<string, readonly acp.SessionConfigOption[]>>
@@ -517,6 +518,7 @@ export class AcpStubAdapter extends LlmAdapter {
           protocolVersion: probe.protocolVersion,
           ...(probe.modes ? { modes: probe.modes } : {}),
           configOptions: acpConfigOptionsSnapshot(probe.configOptions),
+          ...(Array.isArray(probe.availableCommands) ? { availableCommands: probe.availableCommands } : {}),
           ...(probe.modelConfigOptions === undefined
             ? {}
             : {

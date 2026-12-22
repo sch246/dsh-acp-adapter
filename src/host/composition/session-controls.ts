@@ -5,6 +5,7 @@ import type {
   AcpAgentSessionSnapshotView as AgentSessionSnapshotView,
   AcpAgentSessionOptionWrite as AgentSessionOptionWrite,
   AcpAgentModeView as AgentSessionModeView,
+  AcpAvailableCommandView,
 } from '../../contract/remote.ts'
 import { teamModeChoices } from '../../contract/session-modes.ts'
 import { isAcpModelOrReasoningOption, normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
@@ -14,12 +15,55 @@ import type { AcpOptionsSnapshotRecord } from '../../persistence/options-snapsho
 import type { AcpRuntimeContextUsage } from '../../runtime/session/session-runtime.ts'
 import { confirmsAgentOption } from './first-turn-options.ts'
 
+const ACP_AVAILABLE_COMMANDS_LIMIT = 200
+const ACP_AVAILABLE_COMMAND_DESC_MAX = 200
+
+export function normalizeAvailableCommands(raw: unknown): readonly AcpAvailableCommandView[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: AcpAvailableCommandView[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || typeof (item as { name?: unknown }).name !== 'string') continue
+    const rec = item as {
+      name: string
+      description?: unknown
+      inputHint?: unknown
+      input?: { hint?: unknown }
+    }
+    const name = rec.name.trim().replace(/^\/+/, '')
+    if (name.length === 0 || name.length > 128 || seen.has(name)) continue
+    seen.add(name)
+    const rawDesc = typeof rec.description === 'string' ? rec.description.trim() : ''
+    const description =
+      rawDesc.length > ACP_AVAILABLE_COMMAND_DESC_MAX
+        ? `${rawDesc.slice(0, ACP_AVAILABLE_COMMAND_DESC_MAX - 1)}…`
+        : rawDesc
+    const rawHint =
+      typeof rec.inputHint === 'string'
+        ? rec.inputHint
+        : typeof rec.input?.hint === 'string'
+          ? rec.input.hint
+          : ''
+    const inputHint = rawHint.trim().slice(0, 128)
+    out.push({
+      name,
+      ...(description.length > 0 ? { description } : {}),
+      ...(inputHint.length > 0 ? { inputHint } : {}),
+    })
+    if (out.length >= ACP_AVAILABLE_COMMANDS_LIMIT) break
+  }
+  return out
+}
+
 /** The control owner may inspect and configure an established runtime, never start a prompt. */
 interface SessionControlRuntime {
   readonly configOptions?: readonly acp.SessionConfigOption[] | undefined
   readonly modes?: acp.SessionModeState | undefined
   readonly currentModeId?: string | undefined
   readonly contextUsage?: AcpRuntimeContextUsage | undefined
+  readonly availableCommands?: readonly acp.AvailableCommand[] | undefined
+  readonly agyExecutionPhase?: 'idle' | 'active' | 'waiting_subagents' | undefined
+  readonly isWaitingSubagents?: boolean | undefined
   readonly cancelledSessionRefreshPending?: boolean | undefined
   readonly cancelledSessionRefreshBindingId?: string | undefined
   readonly isBusy?: boolean
@@ -46,6 +90,7 @@ interface SessionControlAccess<Runtime extends SessionControlRuntime> {
   recovery(sessionId: string): Promise<AcpRecoveryState | undefined>
   restoreCancelledRuntime(sessionId: string, runtime: Runtime): Promise<void>
   persistSnapshot(sessionId: string, runtime: Runtime): Promise<void>
+  fallbackAvailableCommands?(): readonly acp.AvailableCommand[] | undefined
   changed(sessionId: string): void
 }
 
@@ -259,6 +304,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
             })),
           },
     )
+    const fallbackCommands = normalizeAvailableCommands(this.access.fallbackAvailableCommands?.())
     return {
       sessionId,
       profileId: this.profileId,
@@ -280,6 +326,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
               cost: snapshot.contextUsage.cost ?? null,
             },
       note: 'Last known Agent session state; controls are read-only until the Agent reconnects.',
+      ...(fallbackCommands === undefined ? {} : { availableCommands: fallbackCommands }),
     }
   }
 
@@ -574,11 +621,18 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
         ...(mode.description === undefined ? {} : { description: mode.description }),
       })) ?? null
     const usage = runtime.contextUsage
+    const executionPhase = runtime.agyExecutionPhase ?? (runtime.isBusy ? 'active' : 'idle')
+    const subagentWaiting = runtime.isWaitingSubagents === true
+    const availableCommands = normalizeAvailableCommands(
+      runtime.availableCommands ?? this.access.fallbackAvailableCommands?.(),
+    )
     return {
       sessionId,
       profileId: this.profileId,
       freshness: 'live',
       editable: runtime.isBusy !== true,
+      executionPhase,
+      subagentWaiting,
       configOptions: options,
       modes,
       currentModeId: runtime.currentModeId ?? runtime.modes?.currentModeId ?? null,
@@ -591,7 +645,10 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
               percent: usage.size > 0 ? Math.round((usage.used / usage.size) * 1000) / 10 : 0,
               cost: usage.cost === undefined ? null : usage.cost,
             },
-      note: null,
+      note: subagentWaiting
+        ? 'Main agent is idle waiting for background tasks/subagents; you can steer directly without cancelling them.'
+        : null,
+      ...(availableCommands === undefined ? {} : { availableCommands }),
     }
   }
 

@@ -1,6 +1,7 @@
 import {
   createContext,
   createElement as h,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -28,11 +29,15 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
   ActivityRow,
+  detailValue,
+  isAgySubagentLiveRow,
   visibleActivityRows,
   activityJournalSessionId,
   renderNativeActivityTool,
 } from './AcpActivityNode.ts'
 import type { ActivityNodeProps, ActivityPresentationRow } from './AcpActivityNode.ts'
+import type { AcpActivityView } from '../data/acp-remote.ts'
+import type { AcpActivityJournalHub } from '../data/activity-journal.ts'
 import { mountNativeEntry, type EntryProps } from './native-tool-renderer.ts'
 import { nativeHeaderViewRegistration, ownsNativeHeaderViews } from './native-header-views.ts'
 import type { AcpAuditViewVisibility } from './audit-view-visibility.ts'
@@ -514,6 +519,7 @@ function composeSlot(
   select: (entry: StoredEntry) => boolean,
   wrap: (Native: ComponentType<EntryProps>, props: EntryProps) => ReactNode,
   registration?: (entry: StoredEntry) => Record<string, unknown>,
+  wrapChild?: (entry: StoredEntry, Native: ComponentType<EntryProps>, props: EntryProps) => ReactNode,
 ): void {
   ctx.slots.inject(name as never, () => {
     let current: StoredEntry | undefined
@@ -535,6 +541,7 @@ function composeSlot(
             ...registration?.(next),
           },
           wrap,
+          ...(wrapChild === undefined ? {} : { wrapChild }),
         })
     }
     const unsubscribe = ctx.slots.subscribe(name as never, sync)
@@ -543,6 +550,338 @@ function composeSlot(
       unsubscribe()
       release?.()
     }
+  })
+}
+
+const AGY_LIVE_CATALOG_PREFIX = 'agy-live:'
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface AgyLiveItem {
+  readonly row: AcpActivityView
+  readonly detail: Record<string, unknown>
+  readonly virtualId: string
+}
+
+function foldAgyLiveItems(liveItems: readonly AgyLiveItem[]): AgyLiveItem[] {
+  const byKey = new Map<string, AgyLiveItem>()
+  for (const item of liveItems) {
+    const cid =
+      typeof item.detail.childConversationId === 'string' && item.detail.childConversationId.length > 0
+        ? item.detail.childConversationId
+        : undefined
+    const key = cid ?? item.virtualId
+    const prev = byKey.get(key)
+    if (prev === undefined) {
+      byKey.set(key, item)
+      continue
+    }
+    const projectedChildSessionId =
+      typeof item.detail.projectedChildSessionId === 'string'
+        ? item.detail.projectedChildSessionId
+        : prev.detail.projectedChildSessionId
+    const role =
+      typeof item.detail.role === 'string' &&
+      item.detail.role.length > 0 &&
+      item.detail.role !== 'Antigravity 子代理'
+        ? item.detail.role
+        : prev.detail.role
+    const transcriptPath =
+      typeof item.detail.transcriptPath === 'string' && item.detail.transcriptPath.length > 0
+        ? item.detail.transcriptPath
+        : prev.detail.transcriptPath
+    byKey.set(key, {
+      row: item.row,
+      virtualId: prev.virtualId,
+      detail: {
+        ...item.detail,
+        ...(projectedChildSessionId === undefined ? {} : { projectedChildSessionId }),
+        ...(role === undefined ? {} : { role }),
+        ...(transcriptPath === undefined ? {} : { transcriptPath }),
+      },
+    })
+  }
+  return [...byKey.values()]
+}
+
+function buildAgySummary(id: string, role: string, row: AcpActivityView, detail: Record<string, unknown>) {
+  const running = row.status === 'running'
+  const usage = isRecord(detail.usage) ? detail.usage : undefined
+  const startedAt = typeof detail.startedAt === 'number' ? detail.startedAt : row.time
+  const endedAt =
+    typeof detail.completedAt === 'number'
+      ? detail.completedAt
+      : typeof detail.updatedAt === 'number'
+        ? detail.updatedAt
+        : Date.now()
+  return {
+    id,
+    title: role,
+    running,
+    origin: 'subagent',
+    projectionValues: {
+      ...(usage === undefined
+        ? {}
+        : {
+            tokenUsage: {
+              uncachedInputTokens: typeof usage.inputTokens === 'number' ? usage.inputTokens : 0,
+              outputTokens: typeof usage.outputTokens === 'number' ? usage.outputTokens : 0,
+              cacheReadTokens: typeof usage.cacheReadTokens === 'number' ? usage.cacheReadTokens : 0,
+              cacheWriteTokens: 0,
+            },
+          }),
+      subagentTiming: running
+        ? {
+            settledMs: 0,
+            active: {
+              since: startedAt,
+              through: typeof detail.updatedAt === 'number' ? detail.updatedAt : startedAt,
+            },
+            lastTurnCompleted: false,
+          }
+        : {
+            settledMs: Math.max(0, endedAt - startedAt),
+            lastTurnCompleted: row.status === 'completed',
+          },
+    },
+  }
+}
+
+function mergeAgyLiveSessionsState(
+  raw: Record<string, unknown>,
+  sessionId: string,
+  liveItems: readonly AgyLiveItem[],
+): Record<string, unknown> {
+  if (liveItems.length === 0) return raw
+  const folded = foldAgyLiveItems(liveItems)
+  const projectionsBySession = (raw.projectionsBySession as Record<string, Record<string, unknown>> | undefined) ?? {}
+  const existingProj = projectionsBySession[sessionId]
+  const existingValues = (existingProj?.values as Record<string, unknown> | undefined) ?? {}
+  const existingEntries = Array.isArray(existingValues.subagentCatalog)
+    ? (existingValues.subagentCatalog as Record<string, unknown>[])
+    : []
+  const existingMap = new Map(existingEntries.map((item, idx) => [String(item.id), idx]))
+  const nextEntries = [...existingEntries]
+  const extraById: Record<string, unknown> = {}
+  const rawById = (raw.byId as Record<string, Record<string, unknown>> | undefined) ?? {}
+  let mutated = false
+  for (const { row, detail, virtualId } of folded) {
+    const running = row.status === 'running'
+    const stepCount = typeof detail.stepCount === 'number' ? detail.stepCount : 0
+    const curAct =
+      typeof detail.currentActivity === 'string' && detail.currentActivity.length > 0
+        ? detail.currentActivity
+        : stepCount > 0
+          ? `${stepCount} 步`
+          : '运行中'
+    const role = typeof detail.role === 'string' && detail.role.length > 0 ? detail.role : row.presentation
+    const projId = typeof detail.projectedChildSessionId === 'string' ? detail.projectedChildSessionId : undefined
+    if (projId !== undefined && existingMap.has(projId)) {
+      if (running) {
+        const idx = existingMap.get(projId)!
+        const existingEntry = nextEntries[idx]!
+        const label = (typeof existingEntry.label === 'string' && existingEntry.label) || role
+        nextEntries[idx] = {
+          ...existingEntry,
+          mode: 'continuable',
+          name: curAct,
+          label,
+        }
+        extraById[projId] = {
+          ...(rawById[projId] ?? {}),
+          ...buildAgySummary(projId, label, row, detail),
+        }
+        mutated = true
+      }
+      continue
+    }
+    nextEntries.push({
+      id: virtualId,
+      mode: 'continuable',
+      name: curAct,
+      label: role,
+      createdAt: typeof detail.startedAt === 'number' ? detail.startedAt : row.time,
+    })
+    extraById[virtualId] = buildAgySummary(virtualId, role, row, detail)
+    mutated = true
+  }
+  if (!mutated) return raw
+  return {
+    ...raw,
+    byId: {
+      ...rawById,
+      ...extraById,
+    },
+    projectionsBySession: {
+      ...projectionsBySession,
+      [sessionId]: {
+        ...(existingProj ?? { state: 'ready', error: null, values: {} }),
+        state: 'ready',
+        values: {
+          ...existingValues,
+          subagentCatalog: nextEntries,
+        },
+      },
+    },
+  }
+}
+
+function mergeAgyLiveStatusMap(
+  raw: ReadonlyMap<string, unknown>,
+  liveItems: readonly AgyLiveItem[],
+): ReadonlyMap<string, unknown> {
+  if (liveItems.length === 0) return raw
+  const folded = foldAgyLiveItems(liveItems)
+  let changed = false
+  for (const { row } of folded) {
+    if (row.status === 'running') {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return raw
+  const next = new Map(raw)
+  for (const { row, detail, virtualId } of folded) {
+    if (row.status !== 'running') continue
+    const targetId = typeof detail.projectedChildSessionId === 'string' ? detail.projectedChildSessionId : virtualId
+    next.set(targetId, { running: true })
+  }
+  return next
+}
+
+function openLiveAgyTranscript(
+  sidebarRight: { openResource(uri: string, options: { kind: string; title: string }): void } | undefined,
+  sessionId: string,
+  detail: Record<string, unknown> | undefined,
+): void {
+  if (sidebarRight === undefined || typeof detail?.transcriptPath !== 'string' || detail.transcriptPath.length === 0)
+    return
+  const encodedPath = detail.transcriptPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg).replace(/%3A/gi, ':'))
+    .join('/')
+  const title =
+    typeof detail.role === 'string' && detail.role.length > 0 ? `${detail.role} · transcript.jsonl` : 'transcript.jsonl'
+  sidebarRight.openResource(`dsh-resource://file/session/${encodeURIComponent(sessionId)}/${encodedPath}`, {
+    kind: 'file',
+    title,
+  })
+}
+
+const agyIdentitySelector = <T,>(value: T): T => value
+
+export function LiveAgySubagentCatalogAction({
+  Native,
+  props,
+  journalHub,
+  sidebarRight,
+}: {
+  Native: ComponentType<EntryProps>
+  props: EntryProps & {
+    readonly sessionId: string
+    readonly useSessions: <T>(selector: (state: Record<string, unknown>) => T) => T
+    readonly useSessionStatus: <T>(selector: (state: ReadonlyMap<string, unknown>) => T) => T
+    readonly openChild?: (address: { readonly childSessionId?: string }) => void
+    readonly openChildAside?: (address: { readonly childSessionId?: string }) => void
+  }
+  journalHub: AcpActivityJournalHub
+  sidebarRight?: { openResource(uri: string, options: { kind: string; title: string }): void }
+}): ReactNode {
+  const [liveRows, setLiveRows] = useState<readonly AcpActivityView[]>(() =>
+    journalHub.sessionSnapshot(props.sessionId).filter(isAgySubagentLiveRow),
+  )
+  useEffect(() => {
+    const sync = () => {
+      const next = journalHub.sessionSnapshot(props.sessionId).filter(isAgySubagentLiveRow)
+      setLiveRows((prev) =>
+        prev.length === next.length && prev.every((row, index) => row === next[index]) ? prev : next,
+      )
+    }
+    sync()
+    return journalHub.observeSession(props.sessionId, sync)
+  }, [props.sessionId, journalHub])
+  const liveItems = useMemo<readonly AgyLiveItem[]>(
+    () =>
+      liveRows.flatMap((row) => {
+        const detail = detailValue(row)
+        return isRecord(detail) && detail.kind === 'agy-subagent-live'
+          ? [{ row, detail, virtualId: `${AGY_LIVE_CATALOG_PREFIX}${row.activityId}` }]
+          : []
+      }),
+    [liveRows],
+  )
+  const liveItemsRef = useRef(liveItems)
+  liveItemsRef.current = liveItems
+  const sessionCacheRef = useRef<{
+    raw: Record<string, unknown> | undefined
+    items: readonly AgyLiveItem[] | undefined
+    merged: Record<string, unknown> | undefined
+  }>({ raw: undefined, items: undefined, merged: undefined })
+  const statusCacheRef = useRef<{
+    raw: ReadonlyMap<string, unknown> | undefined
+    items: readonly AgyLiveItem[] | undefined
+    merged: ReadonlyMap<string, unknown> | undefined
+  }>({ raw: undefined, items: undefined, merged: undefined })
+  const wrappedUseSessions = useCallback(
+    <T,>(selector: (state: Record<string, unknown>) => T): T => {
+      const raw = props.useSessions(agyIdentitySelector)
+      const items = liveItemsRef.current
+      const cache = sessionCacheRef.current
+      if (cache.raw !== raw || cache.items !== items) {
+        cache.raw = raw
+        cache.items = items
+        cache.merged = mergeAgyLiveSessionsState(raw, props.sessionId, items)
+      }
+      return selector(cache.merged!)
+    },
+    [props.useSessions, props.sessionId],
+  )
+  const wrappedUseSessionStatus = useCallback(
+    <T,>(selector: (state: ReadonlyMap<string, unknown>) => T): T => {
+      const raw = props.useSessionStatus(agyIdentitySelector)
+      const items = liveItemsRef.current
+      const cache = statusCacheRef.current
+      if (cache.raw !== raw || cache.items !== items) {
+        cache.raw = raw
+        cache.items = items
+        cache.merged = mergeAgyLiveStatusMap(raw, items)
+      }
+      return selector(cache.merged!)
+    },
+    [props.useSessionStatus],
+  )
+  const wrappedOpenChild = useCallback(
+    (address: { readonly childSessionId?: string }) => {
+      if (typeof address?.childSessionId === 'string' && address.childSessionId.startsWith(AGY_LIVE_CATALOG_PREFIX)) {
+        const found = liveItemsRef.current.find((item) => item.virtualId === address.childSessionId)
+        if (found !== undefined) openLiveAgyTranscript(sidebarRight, props.sessionId, found.detail)
+        return
+      }
+      props.openChild?.(address)
+    },
+    [props.openChild, props.sessionId, sidebarRight],
+  )
+  const wrappedOpenChildAside = useCallback(
+    (address: { readonly childSessionId?: string }) => {
+      if (typeof address?.childSessionId === 'string' && address.childSessionId.startsWith(AGY_LIVE_CATALOG_PREFIX)) {
+        const found = liveItemsRef.current.find((item) => item.virtualId === address.childSessionId)
+        if (found !== undefined) openLiveAgyTranscript(sidebarRight, props.sessionId, found.detail)
+        return
+      }
+      props.openChildAside?.(address)
+    },
+    [props.openChildAside, props.sessionId, sidebarRight],
+  )
+  return h(Native, {
+    ...props,
+    __agyWrapped: true,
+    useSessions: wrappedUseSessions,
+    useSessionStatus: wrappedUseSessionStatus,
+    openChild: wrappedOpenChild,
+    openChildAside: wrappedOpenChildAside,
   })
 }
 
