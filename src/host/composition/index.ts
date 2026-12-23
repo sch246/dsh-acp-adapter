@@ -12,6 +12,7 @@ export { Config }
 import { installInstalledProfileRegistry } from './installed-profile-registry.ts'
 import { warnOnHostVersionMismatch } from './host-version.ts'
 import { installHandoffHistory } from '../tools/handoff-history.ts'
+import { configureScopeSettings } from '../kernel-seam.ts'
 
 export const name = 'dsh-acp-adapter'
 // Wait for the host-owned seams before creating routes. This avoids freezing a
@@ -25,7 +26,7 @@ export const inject = ['llm', 'sessions', 'subprocess', 'dshHomePath', 'attachme
 export async function apply(ctx: Context, config: Config): Promise<void> {
   warnOnHostVersionMismatch(ctx)
   ctx.inject(['settings'], (child) => {
-    child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
+    child.effect(() => configureScopeSettings(child.settings, { auto: false }, ctx))
   })
   await installInstalledProfileRegistry(ctx, config, { installRemote: true })
   installHandoffHistory(ctx)

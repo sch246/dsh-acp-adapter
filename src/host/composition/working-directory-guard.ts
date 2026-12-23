@@ -1,4 +1,4 @@
-import { symbols, type Context } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from './session-facts.ts'
 import { acpAgentIdFromRoute } from '../../domain/session/agent-config.ts'
+import { assertScopeActive, unwrapServiceIdentity } from '../kernel-seam.ts'
 
 /** Guard Git effects early and use native directory admission for every direct caller. */
 export function installWorkingDirectoryGuard(
@@ -66,15 +67,13 @@ export function installWorkingDirectoryGuard(
       if (profileId === undefined || path === '') return next()
       const registry = child.get('agents', false)
       const initialEntry = registry?.get(agent.id)
-      const registryIdentity =
-        registry === undefined ? undefined : (Reflect.get(registry, symbols.original) ?? registry)
+      const registryIdentity = registry === undefined ? undefined : unwrapServiceIdentity(registry)
       const assertOwner = (allowUnpublished = false) => {
         signal.throwIfAborted()
-        child.fiber.assertActive()
-        agent.ctx.fiber.assertActive()
+        assertScopeActive(child)
+        assertScopeActive(agent.ctx)
         const activeRegistry = child.get('agents', false)
-        const activeIdentity =
-          activeRegistry === undefined ? undefined : (Reflect.get(activeRegistry, symbols.original) ?? activeRegistry)
+        const activeIdentity = activeRegistry === undefined ? undefined : unwrapServiceIdentity(activeRegistry)
         const registered = activeRegistry?.get(agent.id)
         // Native child setup sets its initial directory before agents.enter().
         const unpublished =

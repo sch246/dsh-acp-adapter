@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createLiveDiagnosticTrace, type LiveDiagnosticTrace } from '../../contract/live-diagnostic-trace.ts'
+import { assertScopeActive } from '../kernel-seam.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -10,7 +11,7 @@ declare module '@deepseek-ai/cordis' {
 /** A disabled observer owned by this Host, shared across adapter remounts. */
 export function ensureHostLiveDiagnostics(ctx: Context): LiveDiagnosticTrace {
   const root = ctx.root
-  root.fiber.assertActive()
+  assertScopeActive(root)
   const existing = root.get('acpLiveDiagnostics', false)
   if (existing !== undefined) return existing
   const trace = createLiveDiagnosticTrace()
