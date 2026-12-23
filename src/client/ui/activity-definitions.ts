@@ -166,10 +166,19 @@ function effectiveRouteForStep(
   return provider
 }
 
+function assistantProvider(event: { readonly type: string; readonly data: unknown }): string | undefined {
+  if (event.type !== 'assistant/message' || !record(event.data)) return undefined
+  const message = record(event.data.message) ? event.data.message : event.data
+  const source = record(message.source) ? message.source : undefined
+  if (source?.kind === 'model' && typeof source.provider === 'string') return source.provider
+  return acpReplayPayloadOf(event)?.profileId
+}
+
 export function createAcpEffectiveRouteDefinition(): ConversationNodeDefinition<AcpEffectiveRouteState> {
   const updateRoute = (state: AcpEffectiveRouteState, match: ConversationMatch): AcpEffectiveRouteState => {
-    const provider = requestProvider(match.event)
-    if (match.event.type !== 'request/header') return state
+    const isHeader = match.event.type === 'request/header'
+    const provider = isHeader ? requestProvider(match.event) : assistantProvider(match.event)
+    if (!isHeader && provider === undefined) return state
     if (provider === state.currentProvider) return state
     const { turn, step } =
       match.location.kind === 'step' ? { turn: match.location.turn.turn, step: match.location.step.step } : {}
@@ -205,7 +214,9 @@ export function createAcpEffectiveRouteDefinition(): ConversationNodeDefinition<
   return {
     kind: 'acp-effective-route',
     match: (event) =>
-      event.type === 'turn/start' || event.type === 'request/header' ? { id: 'effective', role: 'start' } : null,
+      event.type === 'turn/start' || event.type === 'request/header' || assistantProvider(event) !== undefined
+        ? { id: 'effective', role: 'start' }
+        : null,
     start: (_context, match, reader) => {
       const initialProvider = promptProvider(reader.previous<{ readonly prompt?: unknown }>('request-prompt')?.state)
       const state: AcpEffectiveRouteState = {
