@@ -163,7 +163,7 @@ import type { AcpSessionNotification } from '../../protocol/v1/types.ts'
 import { ReplySegments } from './reply-segments.ts'
 import { AcpToolCallReducer } from './tool-call-reducer.ts'
 import type { AcpToolCallPatch, AcpToolCallSnapshot } from './tool-call-reducer.ts'
-import { AcpLocalSettlementError } from './local-settlement.ts'
+import { isAcpLocalSettlementError } from './local-settlement.ts'
 import type { AcpLocalSettlementStatus } from './local-settlement.ts'
 
 function abortReason(signal: AbortSignal): unknown {
@@ -378,6 +378,16 @@ interface HandoffOwner {
   options: GenerateOptions
   toolDirectoryKey: unknown
   off?: () => void
+  lease?: { release(): void } | undefined
+}
+
+export interface AcpProfileAdapterLifecycleOptions {
+  readonly deferSettlementRegistration?: boolean
+  readonly antigravitySubagents?: AntigravitySubagentTracker
+  readonly antigravityMainSync?: AntigravityMainTranscriptSync
+  readonly retainOperation?: (meta: { readonly kind: string; readonly label?: string }) =>
+    | { release(): void }
+    | undefined
 }
 
 export interface AcpProfileRuntime {
@@ -548,6 +558,9 @@ export class AcpProfileAdapter extends LlmAdapter {
   private readonly settlementSink: AcpLocalSettlementSink
   private readonly continuity: AcpHostContinuity
   private readonly ownsContinuity: boolean
+  private readonly ownsAntigravitySubagents: boolean
+  private readonly ownsAntigravityMainSync: boolean
+  private readonly retainOperation: AcpProfileAdapterLifecycleOptions['retainOperation']
   private closing: Promise<void> | undefined
   private settlementOwnerDisposer: (() => Promise<void>) | undefined
   private readonly settlementCloseController = new AbortController()
@@ -656,34 +669,41 @@ export class AcpProfileAdapter extends LlmAdapter {
     private readonly namedSteps?: NamedModelSteps,
     getAntigravityLiveWriter?: () => AntigravityLiveSubagentWriter | undefined,
     getSessions?: () => unknown,
+    lifecycle?: AcpProfileAdapterLifecycleOptions,
   ) {
     super()
     this.ledger = new DispatchLedger(ledgerStore)
     this.ownsContinuity = continuity === undefined && hostRoot === undefined
     this.continuity = continuity ?? (hostRoot === undefined ? new AcpHostContinuity() : ensureHostContinuity(hostRoot))
+    this.retainOperation = lifecycle?.retainOperation
     this.settlementSink = this.localSettlementSink()
-    this.settlementOwnerDisposer = this.continuity.settlements.registerSink(this.profileId, this, this.settlementSink)
-    this.antigravitySubagents = new AntigravitySubagentTracker({
-      ...(this.sidecar === undefined ? {} : { sidecar: this.sidecar }),
-      profileId: this.profileId,
-      ...(getAntigravityLiveWriter === undefined ? {} : { getLiveWriter: getAntigravityLiveWriter }),
-      onChildSettled: ({ parentDshSessionId }) => {
-        if (typeof parentDshSessionId === 'string') {
-          this.runtimeForSession(parentDshSessionId)?.notifyAgyBackgroundActivity?.()
-        }
-      },
-      ...(this.log === undefined ? {} : { log: this.log }),
-    })
-    this.antigravityMainSync = new AntigravityMainTranscriptSync({
-      ...(this.sidecar === undefined ? {} : { sidecar: this.sidecar }),
-      profileId: this.profileId,
-      getSessions: (getSessions ?? (() => this.hostRoot?.get?.('sessions', false))) as never,
-      isSessionBusy: (dshSessionId) => {
-        const rt = this.runtimeForSession(dshSessionId)
-        return rt?.isBusy === true || this.handoffs.has(dshSessionId)
-      },
-      ...(this.log === undefined ? {} : { log: this.log }),
-    })
+    if (lifecycle?.deferSettlementRegistration !== true) {
+      this.activateSettlementOwner()
+    }
+    this.ownsAntigravitySubagents = lifecycle?.antigravitySubagents === undefined
+    this.antigravitySubagents =
+      lifecycle?.antigravitySubagents ??
+      new AntigravitySubagentTracker({
+        ...(this.sidecar === undefined ? {} : { sidecar: this.sidecar }),
+        profileId: this.profileId,
+        ...(getAntigravityLiveWriter === undefined ? {} : { getLiveWriter: getAntigravityLiveWriter }),
+        onChildSettled: ({ parentDshSessionId }) => {
+          if (typeof parentDshSessionId === 'string') {
+            this.notifyAntigravityBackgroundActivity(parentDshSessionId)
+          }
+        },
+        ...(this.log === undefined ? {} : { log: this.log }),
+      })
+    this.ownsAntigravityMainSync = lifecycle?.antigravityMainSync === undefined
+    this.antigravityMainSync =
+      lifecycle?.antigravityMainSync ??
+      new AntigravityMainTranscriptSync({
+        ...(this.sidecar === undefined ? {} : { sidecar: this.sidecar }),
+        profileId: this.profileId,
+        getSessions: (getSessions ?? (() => this.hostRoot?.get?.('sessions', false))) as never,
+        isSessionBusy: (dshSessionId) => this.hasBusySession(dshSessionId),
+        ...(this.log === undefined ? {} : { log: this.log }),
+      })
     this.probeGeneration = this.generationOfSnapshot(snapshotProfile(readConfig()))
     this.sessionControls = new SessionControls(this.profileId, {
       ...(this.sidecar === undefined
@@ -719,6 +739,29 @@ export class AcpProfileAdapter extends LlmAdapter {
       fallbackAvailableCommands: () => this.fallbackAvailableCommands(),
       changed: (id) => this.controlsChanged?.(id),
     })
+  }
+
+  /** Register this adapter as the active LocalSettlementOwner sink after commit/registration succeeds. */
+  activateSettlementOwner(): void {
+    if (this.closing !== undefined || this.settlementOwnerDisposer !== undefined) return
+    this.settlementOwnerDisposer = this.continuity.settlements.registerSink(this.profileId, this, this.settlementSink)
+  }
+
+  /** Whether this adapter currently owns a suspended StreamHandoff for the given session. */
+  hasSuspendedHandoff(sessionId: string): boolean {
+    const owner = this.handoffs.get(sessionId)
+    return owner !== undefined && owner.stream.suspended && !owner.stream.ended
+  }
+
+  /** Whether this adapter currently has active execution or a suspended handoff for the session. */
+  hasBusySession(sessionId: string): boolean {
+    const rt = this.runtimeForSession(sessionId)
+    return rt?.isBusy === true || this.handoffs.has(sessionId)
+  }
+
+  /** Wake a live Antigravity parent runtime in this generation when a child settles. */
+  notifyAntigravityBackgroundActivity(parentDshSessionId: string): void {
+    this.runtimeForSession(parentDshSessionId)?.notifyAgyBackgroundActivity?.()
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -1925,7 +1968,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             await awaitWithSignal(settleExisting, settlementSignal)
           } catch (error) {
             if (settlementSignal.aborted) throw abortReason(settlementSignal)
-            if (!(error instanceof AcpLocalSettlementError)) throw error
+            if (!isAcpLocalSettlementError(error)) throw error
             await self.continuity.settlements.wait(key, settlementSignal)
           }
           if (settlementSignal.aborted) throw abortReason(settlementSignal)
@@ -2039,6 +2082,10 @@ export class AcpProfileAdapter extends LlmAdapter {
           } else yield chunk
         }
         stream.attach(self.executionStream(options, generation, stream, indices.size, confirmedSwitch))
+        owner.lease = self.retainOperation?.({
+          kind: 'stream-handoff',
+          label: `${self.profileId}:${key}`,
+        })
         self.handoffs.set(key, owner)
         const captured = owner
         const cleanup = async (abandonSettlementWait = false): Promise<void> => {
@@ -2088,6 +2135,8 @@ export class AcpProfileAdapter extends LlmAdapter {
   }
 
   private detachHandoffOwner(key: string, owner: HandoffOwner): void {
+    const lease = owner.lease
+    owner.lease = undefined
     try {
       owner.off?.()
     } catch {
@@ -2098,6 +2147,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       }
     } finally {
       if (this.handoffs.get(key) === owner) this.handoffs.delete(key)
+      lease?.release()
     }
   }
 
@@ -2245,6 +2295,10 @@ export class AcpProfileAdapter extends LlmAdapter {
       let terminalSettlementLifetime: (() => void) | undefined
       let stopWatchingTerminalOutcomes: (() => void) | undefined
       let stopWatchingAgyPayloadExternalized: (() => void) | undefined
+      let agyMainSyncTurnLease: symbol | undefined
+      let agyMainSyncSessionId: string | undefined
+      let agyMainSyncWaitForPrompting: Promise<void> | undefined
+      let agyMainSyncPromptSettled = false
       try {
         let validatedPrompt: Awaited<ReturnType<typeof prepareAcpPrompt>>
         let persistedRecovery: AcpRecoveryState | undefined
@@ -3206,15 +3260,18 @@ export class AcpProfileAdapter extends LlmAdapter {
         const externalDelegations: ExternalDelegationObservation[] = []
         const profileKind = effectiveRuntimeOf(self.profileId, profile) ?? self.profileId
         const antigravityTurnToken = `${sessionKey}:${dispatchKey}`
-        if (profileKind === 'antigravity' && typeof runtime.acpSessionId === 'string') {
-          self.antigravitySubagents?.primeParent(runtime.acpSessionId, {
-            dshSessionId: sessionKey,
-            ...(session?.header?.cwd === undefined ? {} : { parentCwd: session.header.cwd }),
-            ...(session?.header?.delegationDepth === undefined
-              ? {}
-              : { parentDelegationDepth: session.header.delegationDepth }),
-          })
-          self.antigravityMainSync?.watchSession(sessionKey, runtime.acpSessionId)
+        if (profileKind === 'antigravity') {
+          if (typeof runtime.acpSessionId === 'string') {
+            self.antigravitySubagents?.primeParent(runtime.acpSessionId, {
+              dshSessionId: sessionKey,
+              ...(session?.header?.cwd === undefined ? {} : { parentCwd: session.header.cwd }),
+              ...(session?.header?.delegationDepth === undefined
+                ? {}
+                : { parentDelegationDepth: session.header.delegationDepth }),
+            })
+            agyMainSyncSessionId = runtime.acpSessionId
+          }
+          agyMainSyncTurnLease = self.antigravityMainSync?.beginDshTurn(sessionKey, runtime.acpSessionId)
         }
         const delegationNormalizer = new ExternalDelegationNormalizer(profileKind)
         const externalFactsByTool = new Map<string, Map<string, ExternalDelegationLiveFact>>()
@@ -3991,7 +4048,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             // before the aborted consumer returns.
             return await settling
           } catch (error) {
-            if (!(error instanceof AcpLocalSettlementError)) throw error
+            if (!isAcpLocalSettlementError(error)) throw error
             await waitForKnownTerminalSettlement()
             return committedBindingAfterSettle
           }
@@ -4090,12 +4147,8 @@ export class AcpProfileAdapter extends LlmAdapter {
               ) {
                 if (profileKind === 'antigravity') {
                   self.antigravitySubagents?.markTurnEnded(antigravityTurnToken, committedBinding)
-                  const agySessionId = committedBinding?.agentSessionId ?? runtime.acpSessionId
-                  if (typeof agySessionId === 'string') {
-                    const scheduleMainAdvance = () => {
-                      void self.antigravityMainSync?.advanceAfterDshTurn(sessionKey, agySessionId).catch(() => undefined)
-                    }
-                    setTimeout(scheduleMainAdvance, 50).unref?.()
+                  if (agyMainSyncSessionId === undefined && typeof committedBinding?.agentSessionId === 'string') {
+                    agyMainSyncSessionId = committedBinding.agentSessionId
                   }
                 }
                 return
@@ -4164,12 +4217,8 @@ export class AcpProfileAdapter extends LlmAdapter {
               } finally {
                 if (profileKind === 'antigravity') {
                   self.antigravitySubagents?.markTurnEnded(antigravityTurnToken, committedBinding)
-                  const agySessionId = committedBinding?.agentSessionId ?? runtime.acpSessionId
-                  if (typeof agySessionId === 'string') {
-                    const scheduleMainAdvance = () => {
-                      void self.antigravityMainSync?.advanceAfterDshTurn(sessionKey, agySessionId).catch(() => undefined)
-                    }
-                    setTimeout(scheduleMainAdvance, 50).unref?.()
+                  if (agyMainSyncSessionId === undefined && typeof committedBinding?.agentSessionId === 'string') {
+                    agyMainSyncSessionId = committedBinding.agentSessionId
                   }
                 }
               }
@@ -4439,6 +4488,10 @@ export class AcpProfileAdapter extends LlmAdapter {
               // Retire the vendor process after response settlement. This also
               // runs for native Stop, whose aborted consumer may never request
               // another iterator item to acknowledge the finish callback.
+              const cancelLease = self.retainOperation?.({
+                kind: 'cancelled-runtime-retirement',
+                label: `${self.profileId}:${sessionKey}`,
+              })
               cancelledRuntimeRetirement = (async () => {
                 try {
                   await runtime.retireCancelledSession?.()
@@ -4448,6 +4501,8 @@ export class AcpProfileAdapter extends LlmAdapter {
                   } catch {
                     /* cleanup diagnostics cannot change persisted output */
                   }
+                } finally {
+                  cancelLease?.release()
                 }
               })()
             }
@@ -4476,7 +4531,7 @@ export class AcpProfileAdapter extends LlmAdapter {
               failure = abortReason(terminalSettlementSignal)
               return
             }
-            let localSettlementFailure: unknown = error instanceof AcpLocalSettlementError ? error : undefined
+            let localSettlementFailure: unknown = isAcpLocalSettlementError(error) ? error : undefined
             try {
               if (localSettlementFailure === undefined) await settleKnownRemoteTerminalAndWait()
               else {
@@ -4798,8 +4853,16 @@ export class AcpProfileAdapter extends LlmAdapter {
           wake = undefined
         })
         self.pendingTerminalResponses.add(prompting)
-        const releasePrompting = () => self.pendingTerminalResponses.delete(prompting)
-        void prompting.then(releasePrompting, releasePrompting)
+        const promptingLease = self.retainOperation?.({
+          kind: 'prompt-terminal',
+          label: `${self.profileId}:${sessionKey}`,
+        })
+        const releasePrompting = () => {
+          agyMainSyncPromptSettled = true
+          self.pendingTerminalResponses.delete(prompting)
+          promptingLease?.release()
+        }
+        agyMainSyncWaitForPrompting = prompting.then(releasePrompting, releasePrompting)
         try {
           while (!done || queue.length > 0) {
             if (queue.length === 0)
@@ -4856,6 +4919,19 @@ export class AcpProfileAdapter extends LlmAdapter {
         reconnectLifetime?.dispose()
         stopWatchingTerminalOutcomes?.()
         stopWatchingAgyPayloadExternalized?.()
+        if (agyMainSyncTurnLease !== undefined) {
+          const lease = agyMainSyncTurnLease
+          agyMainSyncTurnLease = undefined
+          const finishSync = () => {
+            const targetAgySessionId = agyMainSyncSessionId ?? runtime.acpSessionId
+            void self.antigravityMainSync?.finishDshTurn(sessionKey, targetAgySessionId, lease).catch(() => undefined)
+          }
+          if (agyMainSyncWaitForPrompting !== undefined && !agyMainSyncPromptSettled) {
+            void agyMainSyncWaitForPrompting.then(finishSync, finishSync)
+          } else {
+            finishSync()
+          }
+        }
       }
     })()
   }
@@ -4979,46 +5055,68 @@ export class AcpProfileAdapter extends LlmAdapter {
     }
   }
 
+  private async withSettlementLease<T>(operation: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const lease = this.retainOperation?.({
+      kind: 'local-settlement',
+      label: `${this.profileId}:${operation}:${sessionId}`,
+    })
+    try {
+      return await fn()
+    } finally {
+      lease?.release()
+    }
+  }
+
   private localSettlementSink(): AcpLocalSettlementSink {
     return {
-      commitDirectoryFork: async (sessionId, parent, replacement, model) => {
-        if (this.sidecar === undefined) throw new Error('ACP sidecar is unavailable for directory fork persistence')
-        try {
-          await this.sidecar.commitDirectoryFork(sessionId as never, parent, replacement, model)
-        } catch (error) {
-          // An acknowledged local write can fail on its return path. Accept only the
-          // complete child generation and its matching healthy record; a parent intent is still pending.
-          const current = await this.sidecar.readLatestBinding(sessionId as never)
-          const recovery = await this.sidecar.readRecoveryState(sessionId as never)
-          if (
-            current?.status !== 'ok' ||
-            !isDeepStrictEqual({ ...current.binding, time: 0 }, { ...replacement, time: 0 }) ||
-            recovery?.kind !== 'healthy' ||
-            recovery.provider !== replacement.provider ||
-            recovery.acpSessionId !== replacement.agentSessionId ||
-            recovery.generation !== replacement.generation
-          )
-            throw error
-        }
-        this.sessionControls.advanceBinding(sessionId, parent, replacement)
-      },
-      settleDispatch: (sessionId, key) => this.ledger.settle(sessionId, key),
-      clearUndispatchedDispatch: async (sessionId, key) => {
-        if (this.sidecar === undefined) throw new Error('ACP sidecar is unavailable for undispatched input settlement')
-        try {
-          await this.sidecar.clearDispatch(sessionId as never, key)
-        } catch (error) {
-          if ((await this.ledger.read(sessionId, key)) !== undefined) throw error
-        }
-        if ((await this.ledger.read(sessionId, key)) !== undefined)
-          throw new Error('ACP undispatched input guard was not cleared')
-      },
-      readDispatch: (sessionId, key) => this.ledger.read(sessionId, key),
-      writeRuntimeSnapshot: async (sessionId, snapshot) => {
-        if (this.sidecar === undefined) throw new Error('ACP sidecar is unavailable for terminal snapshot persistence')
-        await this.sidecar.writeOptionSnapshot(sessionId as never, snapshot)
-      },
-      refreshBindingHead: (sessionId, session, target) => this.refreshBindingHead(sessionId, session, target),
+      commitDirectoryFork: (sessionId, parent, replacement, model) =>
+        this.withSettlementLease('commitDirectoryFork', sessionId, async () => {
+          if (this.sidecar === undefined) throw new Error('ACP sidecar is unavailable for directory fork persistence')
+          try {
+            await this.sidecar.commitDirectoryFork(sessionId as never, parent, replacement, model)
+          } catch (error) {
+            // An acknowledged local write can fail on its return path. Accept only the
+            // complete child generation and its matching healthy record; a parent intent is still pending.
+            const current = await this.sidecar.readLatestBinding(sessionId as never)
+            const recovery = await this.sidecar.readRecoveryState(sessionId as never)
+            if (
+              current?.status !== 'ok' ||
+              !isDeepStrictEqual({ ...current.binding, time: 0 }, { ...replacement, time: 0 }) ||
+              recovery?.kind !== 'healthy' ||
+              recovery.provider !== replacement.provider ||
+              recovery.acpSessionId !== replacement.agentSessionId ||
+              recovery.generation !== replacement.generation
+            )
+              throw error
+          }
+          this.sessionControls.advanceBinding(sessionId, parent, replacement)
+        }),
+      settleDispatch: (sessionId, key) =>
+        this.withSettlementLease('settleDispatch', sessionId, () => this.ledger.settle(sessionId, key)),
+      clearUndispatchedDispatch: (sessionId, key) =>
+        this.withSettlementLease('clearUndispatchedDispatch', sessionId, async () => {
+          if (this.sidecar === undefined)
+            throw new Error('ACP sidecar is unavailable for undispatched input settlement')
+          try {
+            await this.sidecar.clearDispatch(sessionId as never, key)
+          } catch (error) {
+            if ((await this.ledger.read(sessionId, key)) !== undefined) throw error
+          }
+          if ((await this.ledger.read(sessionId, key)) !== undefined)
+            throw new Error('ACP undispatched input guard was not cleared')
+        }),
+      readDispatch: (sessionId, key) =>
+        this.withSettlementLease('readDispatch', sessionId, () => this.ledger.read(sessionId, key)),
+      writeRuntimeSnapshot: (sessionId, snapshot) =>
+        this.withSettlementLease('writeRuntimeSnapshot', sessionId, async () => {
+          if (this.sidecar === undefined)
+            throw new Error('ACP sidecar is unavailable for terminal snapshot persistence')
+          await this.sidecar.writeOptionSnapshot(sessionId as never, snapshot)
+        }),
+      refreshBindingHead: (sessionId, session, target) =>
+        this.withSettlementLease('refreshBindingHead', sessionId, () =>
+          this.refreshBindingHead(sessionId, session, target),
+        ),
     }
   }
 
@@ -5307,8 +5405,8 @@ export class AcpProfileAdapter extends LlmAdapter {
   private async closeOwnedResources(): Promise<void> {
     const failures: unknown[] = []
     this.projectionAdmissionClosed = true
-    this.antigravitySubagents?.dispose()
-    this.antigravityMainSync?.dispose()
+    if (this.ownsAntigravitySubagents) this.antigravitySubagents?.dispose()
+    if (this.ownsAntigravityMainSync) this.antigravityMainSync?.dispose()
     this.settlementCloseController.abort(new DOMException('Adapter closed', 'AbortError'))
     const reviewsClosed = this.approvalReview?.close()
     this.sessionOperationControllers.clear()
@@ -5390,9 +5488,26 @@ export class AcpProfileAdapter extends LlmAdapter {
     if (this.runtimes.get(key) !== runtime) return
     await this.preservePendingAgentTurnFailure(key, runtime)
     if (this.runtimes.get(key) !== runtime) return
-    this.continuity.executionOwners.retain(key.slice(0, key.lastIndexOf(':')), runtime)
+    const sessionId = key.slice(0, key.lastIndexOf(':'))
+    this.continuity.executionOwners.retain(sessionId, runtime)
+    if (
+      runtime.waitForHostCallsSettled !== undefined &&
+      (runtime.hasPendingHostCalls?.() === true ||
+        runtime.hasUncommittedHostFeedback?.() === true ||
+        runtime.hasRetainedHostFeedback?.() === true)
+    ) {
+      const hostCallsLease = this.retainOperation?.({
+        kind: 'host-tool-calls',
+        label: `${this.profileId}:${sessionId}`,
+      })
+      if (hostCallsLease !== undefined) {
+        void Promise.resolve()
+          .then(() => runtime.waitForHostCallsSettled?.())
+          .finally(() => hostCallsLease.release())
+      }
+    }
     this.runtimes.delete(key)
-    this.controlsChanged?.(key.slice(0, key.lastIndexOf(':')))
+    this.controlsChanged?.(sessionId)
     await runtime.close().catch(() => undefined)
   }
 

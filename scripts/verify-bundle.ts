@@ -189,6 +189,8 @@ if (typeof zodRange !== 'string' || !/^\d+\.\d+\.\d+$/.test(zodRange)) {
 
 const REQUIRED_ARTIFACTS = [
   'lib/index.js',
+  // Dynamically loaded via GenerationSlot swappableEntryUrl rather than a static import.
+  'lib/host/composition/profile-adapter-swappable.js',
   // Spawned via new URL rather than a static import; require it in the packed artifact.
   'lib/runtime/session/team-mcp-stdio.js',
   'lib/runtime/process/agy-hook-client.js',

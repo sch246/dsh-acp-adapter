@@ -65,6 +65,7 @@ const MAX_TEXT_CHARS = 64_000
 const MAX_TOOL_OUTPUT_CHARS = 32_000
 const CHECKPOINT_PREVIEW_CHARS = 2_000
 const SYNC_POLL_MS = 5_000
+const DSH_TURN_SETTLE_DELAY_MS = 250
 
 export type ProjectableMainSegment =
   | { readonly kind: 'checkpoint'; readonly step: NormalizedAgyStep; readonly lastStepIndex: number }
@@ -356,6 +357,10 @@ export class AntigravityMainTranscriptSync {
   >()
   private readonly memoryWatermarks = new Map<string, { acpSessionId: string; lastSyncedStepIndex: number }>()
   private readonly queues = new Map<string, Promise<MainSyncResult>>()
+  private readonly dshTurnLeases = new Map<string, Set<symbol>>()
+  private readonly finishingLeases = new Set<symbol>()
+  private readonly pendingSettleTimers = new Set<ReturnType<typeof setTimeout>>()
+  private readonly pendingSettleCancels = new Set<() => void>()
   private timer: ReturnType<typeof setInterval> | undefined
   private polling = false
   private disposed = false
@@ -451,7 +456,121 @@ export class AntigravityMainTranscriptSync {
     this.ensureTimer()
   }
 
-  advanceAfterDshTurn(dshSessionId: string, acpSessionId: string): Promise<MainSyncResult> {
+  hasActiveDshTurn(dshSessionId: string): boolean {
+    const leases = this.dshTurnLeases.get(dshSessionId)
+    return leases !== undefined && leases.size > 0
+  }
+
+  private isBlockedByDshTurn(dshSessionId: string): boolean {
+    return this.hasActiveDshTurn(dshSessionId) || this.isSessionBusy(dshSessionId)
+  }
+
+  private releaseDshTurnLease(dshSessionId: string, lease: symbol): void {
+    this.finishingLeases.delete(lease)
+    const leases = this.dshTurnLeases.get(dshSessionId)
+    if (!leases) return
+    leases.delete(lease)
+    if (leases.size === 0) {
+      this.dshTurnLeases.delete(dshSessionId)
+    }
+  }
+
+  beginDshTurn(dshSessionId: string, acpSessionId?: string): symbol {
+    const lease = Symbol('dsh-turn')
+    if (this.disposed || !dshSessionId) return lease
+    let leases = this.dshTurnLeases.get(dshSessionId)
+    if (!leases) {
+      leases = new Set()
+      this.dshTurnLeases.set(dshSessionId, leases)
+    }
+    leases.add(lease)
+    if (typeof acpSessionId === 'string' && UUID_RE.test(acpSessionId)) {
+      this.watchSession(dshSessionId, acpSessionId)
+    }
+    return lease
+  }
+
+  finishDshTurn(
+    dshSessionId: string,
+    acpSessionId: string | undefined,
+    lease: symbol,
+    opts: { readonly settleDelayMs?: number } = {},
+  ): Promise<MainSyncResult> {
+    const leases = this.dshTurnLeases.get(dshSessionId)
+    if (this.disposed || !dshSessionId || !leases?.has(lease) || this.finishingLeases.has(lease)) {
+      if (this.disposed && dshSessionId) this.releaseDshTurnLease(dshSessionId, lease)
+      return Promise.resolve({ checkpoints: 0, externalTurns: 0, watermark: -1 })
+    }
+    this.finishingLeases.add(lease)
+
+    if (typeof acpSessionId !== 'string' || !UUID_RE.test(acpSessionId)) {
+      this.releaseDshTurnLease(dshSessionId, lease)
+      return Promise.resolve({ checkpoints: 0, externalTurns: 0, watermark: -1 })
+    }
+
+    const delayMs = Math.max(0, opts.settleDelayMs ?? DSH_TURN_SETTLE_DELAY_MS)
+    return new Promise<MainSyncResult>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const complete = (result: MainSyncResult): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          this.pendingSettleTimers.delete(timer)
+          timer = undefined
+        }
+        this.pendingSettleCancels.delete(cancelOnDispose)
+        this.releaseDshTurnLease(dshSessionId, lease)
+        resolve(result)
+      }
+      const cancelOnDispose = (): void => {
+        complete({ checkpoints: 0, externalTurns: 0, watermark: -1 })
+      }
+      this.pendingSettleCancels.add(cancelOnDispose)
+      const settle = () => {
+        if (settled) return
+        if (this.disposed) {
+          cancelOnDispose()
+          return
+        }
+        const hasOtherActiveLease = (this.dshTurnLeases.get(dshSessionId)?.size ?? 0) > 1
+        void this.advanceAfterDshTurn(dshSessionId, acpSessionId, {
+          deferCheckpointsIfTurnOpen: hasOtherActiveLease,
+        })
+          .catch((error: unknown) => {
+            this.log?.(
+              `dsh-acp: failed to advance agy main sync after DSH turn for ${dshSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+            )
+            return {
+              checkpoints: 0,
+              externalTurns: 0,
+              watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1,
+            }
+          })
+          .then((result) => {
+            complete(result)
+          })
+      }
+      if (delayMs === 0) {
+        settle()
+        return
+      }
+      timer = setTimeout(() => {
+        if (timer !== undefined) this.pendingSettleTimers.delete(timer)
+        timer = undefined
+        settle()
+      }, delayMs)
+      timer.unref?.()
+      this.pendingSettleTimers.add(timer)
+    })
+  }
+
+  advanceAfterDshTurn(
+    dshSessionId: string,
+    acpSessionId: string,
+    opts: { readonly deferCheckpointsIfTurnOpen?: boolean } = {},
+  ): Promise<MainSyncResult> {
     return this.enqueue(dshSessionId, async () => {
       const entry = this.ensureTailer(dshSessionId, acpSessionId)
       if (!entry) return { checkpoints: 0, externalTurns: 0, watermark: -1 }
@@ -465,11 +584,17 @@ export class AntigravityMainTranscriptSync {
         (s) => s.stepIndex > prevWatermark && s.type === 'CHECKPOINT' && !isStepPending(s),
       )
       let checkpointsProjected = 0
+      let checkpointDeferredByOpenTurn = false
       if (newCheckpoints.length > 0) {
-        checkpointsProjected = await this.projectCheckpointsOnly(dshSessionId, newCheckpoints)
+        const res = await this.projectCheckpointsOnly(dshSessionId, newCheckpoints)
+        checkpointsProjected = res.projected
+        checkpointDeferredByOpenTurn = res.deferredByOpenTurn
       }
       const newTip = steps[steps.length - 1]!.stepIndex
-      const nextWatermark = Math.max(prevWatermark, newTip)
+      const nextWatermark =
+        checkpointDeferredByOpenTurn && opts.deferCheckpointsIfTurnOpen === true
+          ? Math.max(prevWatermark, newCheckpoints[0]!.stepIndex - 1)
+          : Math.max(prevWatermark, newTip)
       this.writeWatermark(dshSessionId, acpSessionId, nextWatermark)
       this.ensureTimer()
       return { checkpoints: checkpointsProjected, externalTurns: 0, watermark: nextWatermark }
@@ -482,7 +607,7 @@ export class AntigravityMainTranscriptSync {
     opts: { readonly ignoreBusy?: boolean; readonly syncFromStart?: boolean } = {},
   ): Promise<MainSyncResult> {
     return this.enqueue(dshSessionId, async () => {
-      if (!opts.ignoreBusy && this.isSessionBusy(dshSessionId)) {
+      if (!opts.ignoreBusy && this.isBlockedByDshTurn(dshSessionId)) {
         return { checkpoints: 0, externalTurns: 0, watermark: this.readWatermark(dshSessionId, acpSessionId) ?? -1 }
       }
       const entry = this.ensureTailer(dshSessionId, acpSessionId)
@@ -696,13 +821,13 @@ export class AntigravityMainTranscriptSync {
   private async projectCheckpointsOnly(
     dshSessionId: string,
     checkpointSteps: readonly NormalizedAgyStep[],
-  ): Promise<number> {
+  ): Promise<{ readonly projected: number; readonly deferredByOpenTurn: boolean }> {
     const store = this.sessionStore()
-    if (!store) return 0
+    if (!store) return { projected: 0, deferredByOpenTurn: false }
     const session = store.get(SessionId(dshSessionId))
-    if (session === undefined) return 0
+    if (session === undefined) return { projected: 0, deferredByOpenTurn: false }
     const existing = existingExtStepInfo(session)
-    if (existing.turnOpen) return 0
+    if (existing.turnOpen) return { projected: 0, deferredByOpenTurn: true }
     let turnNum = existing.maxTurn
     let count = 0
     for (const cp of checkpointSteps) {
@@ -736,7 +861,7 @@ export class AntigravityMainTranscriptSync {
     if (count > 0) {
       await store.flush?.(session)
     }
-    return count
+    return { projected: count, deferredByOpenTurn: false }
   }
 
   async bootstrapFromSidecar(): Promise<void> {
@@ -780,7 +905,7 @@ export class AntigravityMainTranscriptSync {
     try {
       for (const [dshSessionId, entry] of [...this.watched.entries()]) {
         if (this.disposed) break
-        if (this.isSessionBusy(dshSessionId)) continue
+        if (this.isBlockedByDshTurn(dshSessionId)) continue
         if (!entry.tailer.hasFileChanged()) continue
         await this.syncSession(dshSessionId, entry.acpSessionId).catch((error: unknown) => {
           this.log?.(
@@ -799,6 +924,16 @@ export class AntigravityMainTranscriptSync {
       clearInterval(this.timer)
       this.timer = undefined
     }
+    for (const cancel of [...this.pendingSettleCancels]) {
+      cancel()
+    }
+    this.pendingSettleCancels.clear()
+    for (const timer of this.pendingSettleTimers) {
+      clearTimeout(timer)
+    }
+    this.pendingSettleTimers.clear()
+    this.dshTurnLeases.clear()
+    this.finishingLeases.clear()
     this.watched.clear()
     this.queues.clear()
   }

@@ -2,12 +2,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import { acpDeclaredModelRoute, acpModelConfigOption, isAcpAgentManagedModel } from '../../contract/model-selection.ts'
-import type { AcpProfileAdapter } from './profile-adapter.ts'
+import type { AcpProfileAdapterFace } from './micro-gen-abi.ts'
 
 /** Keep the native picker usable for defaults and conversations saved before it listed only named models. */
 export function installInheritedModelSelection(
   ctx: Context,
-  adapterFor: (provider: string) => AcpProfileAdapter | undefined,
+  adapterFor: (provider: string) => AcpProfileAdapterFace | undefined,
 ): void {
   ctx.inject(['agents', 'sessionProjections'], async (child) => {
     const apply = async (agent: Agent, signal?: AbortSignal): Promise<void> => {

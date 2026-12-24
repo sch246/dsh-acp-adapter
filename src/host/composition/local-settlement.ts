@@ -1,7 +1,14 @@
 export type AcpLocalSettlementStatus = 'saving-results' | 'storage-error'
 
+/** Stable cross-generation brand so micro-gen swaps never break settlement error discrimination. */
+export const ACP_LOCAL_SETTLEMENT_ERROR_SYMBOL = Symbol.for('@zaimokuza/dsh-acp-adapter/AcpLocalSettlementError')
+export const ACP_LOCAL_SETTLEMENT_SHUTDOWN_ERROR_SYMBOL = Symbol.for(
+  '@zaimokuza/dsh-acp-adapter/AcpLocalSettlementShutdownError',
+)
+
 export class AcpLocalSettlementError extends Error {
   readonly code = 'ACP_LOCAL_SETTLEMENT_FAILED'
+  readonly [ACP_LOCAL_SETTLEMENT_ERROR_SYMBOL] = true
 
   constructor(cause?: unknown) {
     super(
@@ -12,9 +19,19 @@ export class AcpLocalSettlementError extends Error {
   }
 }
 
+export function isAcpLocalSettlementError(error: unknown): error is AcpLocalSettlementError {
+  if (error instanceof AcpLocalSettlementError) return true
+  if (typeof error !== 'object' || error === null) return false
+  return (
+    Reflect.get(error, ACP_LOCAL_SETTLEMENT_ERROR_SYMBOL) === true ||
+    Reflect.get(error, 'code') === 'ACP_LOCAL_SETTLEMENT_FAILED'
+  )
+}
+
 /** Final shutdown could not save already completed work; retrying tools is unsafe. */
 export class AcpLocalSettlementShutdownError extends Error {
   readonly code = 'ACP_LOCAL_SETTLEMENT_SHUTDOWN_FAILED'
+  readonly [ACP_LOCAL_SETTLEMENT_SHUTDOWN_ERROR_SYMBOL] = true
 
   constructor(
     readonly pending: readonly { readonly sessionId: string; readonly profileId: string; readonly key: string }[],
@@ -24,6 +41,15 @@ export class AcpLocalSettlementShutdownError extends Error {
     )
     this.name = 'AcpLocalSettlementShutdownError'
   }
+}
+
+export function isAcpLocalSettlementShutdownError(error: unknown): error is AcpLocalSettlementShutdownError {
+  if (error instanceof AcpLocalSettlementShutdownError) return true
+  if (typeof error !== 'object' || error === null) return false
+  return (
+    Reflect.get(error, ACP_LOCAL_SETTLEMENT_SHUTDOWN_ERROR_SYMBOL) === true ||
+    Reflect.get(error, 'code') === 'ACP_LOCAL_SETTLEMENT_SHUTDOWN_FAILED'
+  )
 }
 
 interface SettlementTask {
@@ -107,7 +133,7 @@ function shortRetryDelay(attempt: number): Promise<void> {
 /** Explicit owner shared by one Host, or directly owned by a standalone adapter. */
 export class LocalSettlementOwner {
   private readonly sessions = new Map<string, SessionSettlement>()
-  private readonly owners = new Map<string, SettlementOwner>()
+  private readonly ownerStacks = new Map<string, SettlementOwner[]>()
   private retiredOwnerTokens = new WeakSet<object>()
   private acceptingOwners = true
   private retriesEnabled = true
@@ -131,7 +157,11 @@ export class LocalSettlementOwner {
     return (this.closing ??= (async () => {
       // Existing sinks remain legal for a bounded final attempt. Consumers
       // normally drain their own profile before releasing its storage owner.
-      await Promise.allSettled([...this.owners].map(([profileId, owner]) => this.settleProfile(profileId, owner.token)))
+      const activeOwners = [...this.ownerStacks.entries()].flatMap(([profileId, stack]) => {
+        const top = stack.at(-1)
+        return top?.active === true ? [[profileId, top] as const] : []
+      })
+      await Promise.allSettled(activeOwners.map(([profileId, owner]) => this.settleProfile(profileId, owner.token)))
       this.closed = true
       for (;;) {
         const running = [...this.sessions.values()].flatMap((state) =>
@@ -153,7 +183,7 @@ export class LocalSettlementOwner {
         state.waiters.clear()
       }
       this.sessions.clear()
-      this.owners.clear()
+      this.ownerStacks.clear()
       this.retiredOwnerTokens = new WeakSet()
       if (pending.length > 0) throw new AcpLocalSettlementShutdownError(pending)
     })())
@@ -203,8 +233,27 @@ export class LocalSettlementOwner {
   }
 
   private ownerFor(profileId: string): SettlementOwner | undefined {
-    const owner = this.owners.get(profileId)
+    const stack = this.ownerStacks.get(profileId)
+    const owner = stack?.at(-1)
     return owner?.active === true ? owner : undefined
+  }
+
+  private hasOwnerEntry(profileId: string): boolean {
+    const stack = this.ownerStacks.get(profileId)
+    return stack !== undefined && stack.length > 0
+  }
+
+  private triggerPendingBackgroundDrains(profileId: string, owner: SettlementOwner): void {
+    if (this.closed || !owner.active) return
+    for (const [sessionId, state] of this.sessions) {
+      if (state.order.some((key) => state.tasks.get(key)?.profileId === profileId)) {
+        clearRetry(state)
+        if (state.running === undefined)
+          void this.drain(state, sessionId, profileId, owner.sink, owner.token, 'background')
+            .catch(() => undefined)
+            .finally(() => this.cleanupEmptySession(sessionId, state))
+      }
+    }
   }
 
   private scheduleRetry(sessionId: string, state: SessionSettlement, profileId: string): void {
@@ -263,7 +312,7 @@ export class LocalSettlementOwner {
         }
         if (task.profileId !== profileId) return
         const currentOwner = this.ownerFor(task.profileId)
-        const hasRegisteredOwner = this.owners.has(task.profileId)
+        const hasRegisteredOwner = this.hasOwnerEntry(task.profileId)
         const fallbackIsLive = fallbackOwner !== undefined && !this.retiredOwnerTokens.has(fallbackOwner)
         const sink = currentOwner?.sink ?? (!hasRegisteredOwner && fallbackIsLive ? fallbackSink : undefined)
         const owner = currentOwner?.token ?? (!hasRegisteredOwner && fallbackIsLive ? fallbackOwner : undefined)
@@ -311,30 +360,32 @@ export class LocalSettlementOwner {
     }
   }
 
-  /** Register the current profile sink. Replaced owners cannot unregister a newer adapter. */
+  /**
+   * Register the current profile sink. Newer registrations supersede older ones on a stack;
+   * retiring a failed/rolled-back top owner automatically restores the previous live owner.
+   */
   registerSink(profileId: string, ownerToken: object, sink: object): () => Promise<void> {
     if (!this.acceptingOwners) throw new Error('ACP_LOCAL_SETTLEMENT_CLOSED')
-    const owners = this.owners
-    const owner: SettlementOwner = { token: ownerToken, sink, active: true }
-    const replaced = owners.get(profileId)
-    if (replaced !== undefined) replaced.active = false
-    owners.set(profileId, owner)
-
-    for (const [sessionId, state] of this.sessions) {
-      if (state.order.some((key) => state.tasks.get(key)?.profileId === profileId)) {
-        clearRetry(state)
-        if (state.running === undefined)
-          void this.drain(state, sessionId, profileId, sink, ownerToken, 'background')
-            .catch(() => undefined)
-            .finally(() => this.cleanupEmptySession(sessionId, state))
-      }
+    let stack = this.ownerStacks.get(profileId)
+    if (stack === undefined) {
+      stack = []
+      this.ownerStacks.set(profileId, stack)
     }
+    const previous = stack.at(-1)
+    if (previous !== undefined) previous.active = false
+    const owner: SettlementOwner = { token: ownerToken, sink, active: true }
+    stack.push(owner)
+    this.triggerPendingBackgroundDrains(profileId, owner)
 
+    let retired = false
     return async () => {
+      if (retired) return
+      retired = true
       owner.active = false
       this.retiredOwnerTokens.add(ownerToken)
-      const current = this.owners.get(profileId)
-      if (current === owner) {
+      const currentStack = this.ownerStacks.get(profileId)
+      const wasTop = currentStack !== undefined && currentStack.at(-1) === owner
+      if (wasTop) {
         for (const state of this.sessions.values()) {
           if (state.retryProfileId === profileId) clearRetry(state)
         }
@@ -343,7 +394,24 @@ export class LocalSettlementOwner {
         .filter((state) => state.running !== undefined && state.runningOwner === ownerToken)
         .map((state) => state.running)
       await Promise.allSettled(pending)
-      if (this.owners.get(profileId) === owner) this.owners.delete(profileId)
+      const liveStack = this.ownerStacks.get(profileId)
+      if (liveStack === undefined) return
+      const index = liveStack.indexOf(owner)
+      const removedTop = index !== -1 && index === liveStack.length - 1
+      if (index !== -1) liveStack.splice(index, 1)
+      // Prune any already-retired ancestors at the top of the stack.
+      while (liveStack.length > 0 && this.retiredOwnerTokens.has(liveStack[liveStack.length - 1]!.token)) {
+        liveStack.pop()
+      }
+      if (liveStack.length === 0) {
+        this.ownerStacks.delete(profileId)
+        return
+      }
+      if (removedTop && !this.closed) {
+        const restored = liveStack[liveStack.length - 1]!
+        restored.active = true
+        this.triggerPendingBackgroundDrains(profileId, restored)
+      }
     }
   }
 

@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { AcpMemberModelSelection, AcpSidecar } from '../../persistence/sidecar.ts'
 import { modeIntentBindingKey } from '../../persistence/sidecar.ts'
-import type { AcpProfileAdapter } from '../composition/profile-adapter.ts'
+import type { AcpProfileAdapterFace } from '../composition/micro-gen-abi.ts'
 import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
 import {
   ACP_CURRENT_CONFIG_MODEL_ID,
@@ -16,7 +16,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 
 export interface MemberModelDependencies {
   sidecar: AcpSidecar
-  adapterFor(provider: string): AcpProfileAdapter | undefined
+  adapterFor(provider: string): AcpProfileAdapterFace | undefined
 }
 
 /** Keep only unapplied dormant intent outside the native model-selection owner. */

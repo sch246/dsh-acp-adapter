@@ -9,7 +9,6 @@ import { resolveTerminalJobs } from './terminal-jobs.ts'
 import { resolveQwenTaskJobs } from './qwen-task-jobs.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createDshToolBridge, createDshToolBridgeKey } from '../tools/bridge.ts'
 import { installStepToolAdmissions } from '../tools/step-tool-admissions.ts'
 import { ensureHostLiveDiagnostics } from './live-diagnostics.ts'
 import { ensureHostContinuity } from './host-continuity.ts'
@@ -24,7 +23,8 @@ import { createAcpLogger } from '../../domain/observability/logging.ts'
 import { installExternalAgentContext } from './external-agent-context.ts'
 import { externalAgentApproval } from './external-agent-approval.ts'
 import { externalAgentPermissionQuestions } from './external-agent-questions.ts'
-import { AcpProfileAdapter } from './profile-adapter.ts'
+import { AcpMicroGenerationManager, ProfileAdapterSlotProxy } from './micro-generation.ts'
+import type { AcpSwappableGeneration, KernelGenerationSlot } from './micro-gen-abi.ts'
 import { installWorkingDirectoryGuard } from './working-directory-guard.ts'
 import { installAcpForkTools } from './fork-tools.ts'
 import { profileLaunchIdentityHash } from '../../domain/session/launch-fingerprint.ts'
@@ -183,6 +183,8 @@ export interface InstalledProfileRegistry {
   agents(): ReadonlyMap<string, AcpAgentConfig>
   /** Resolve an LLM route id (`acp-<id>`) to its agent; undefined for foreign/unknown routes. */
   resolveRoute(provider: string): AcpResolvedAgent | undefined
+  /** Micro-generation slot backing swappable ACP business implementations. */
+  readonly generationSlot?: KernelGenerationSlot<AcpSwappableGeneration>
 }
 
 export interface InstalledProfileRegistryOptions {
@@ -197,6 +199,12 @@ export interface InstalledProfileRegistryOptions {
    * spawn）。缺席 = 未接线，probe 以 spawn-failure fail closed。
    */
   subprocess?: SubprocessSeamResolution
+  /** Optional overrides for the micro-generation slot (primarily for targeted tests). */
+  microGeneration?: {
+    readonly slotName?: string
+    readonly swappableEntryUrl?: string
+    readonly initialNamespace?: unknown
+  }
 }
 
 /** Release ACP producers alongside native jobs during owner-scope disposal.
@@ -276,7 +284,6 @@ export async function installInstalledProfileRegistry(
   assertScopeActive(ctx)
   const readFacts = sessionFactsReader(ctx)
   const readToolAdmission = installStepToolAdmissions(ctx)
-  const toolBridgeKey = createDshToolBridgeKey(readToolAdmission)
   let disposed = false
   const log = createAcpLogger(ctx.logger)
   const sidecar = installAcpSidecar(ctx, continuity.uncommittedWithdrawals)
@@ -288,7 +295,7 @@ export async function installInstalledProfileRegistry(
       () => [...registrations.keys()],
       (id) => routeGenerations.get(acpRouteId(id))?.identity,
     )
-  const profileAdapters = new Map<string, AcpProfileAdapter>()
+  const profileAdapters = new Map<string, ProfileAdapterSlotProxy>()
   const namedSteps = new NamedModelSteps()
   const canSwitchNamedModel = (provider: string) => {
     const profile = acpAgentIdFromRoute(provider)
@@ -520,7 +527,7 @@ export async function installInstalledProfileRegistry(
   // Adapters are also the owner of provider-composition recovery verbs. Keep
   // this map available before constructing the additive Remote service.
   const retiringProfiles = new Set<Promise<void>>()
-  const closeProfile = (adapter: AcpProfileAdapter): Promise<void> => {
+  const closeProfile = (adapter: ProfileAdapterSlotProxy): Promise<void> => {
     const completion = Promise.withResolvers<void>()
     retiringProfiles.add(completion.promise)
     const release = (): void => {
@@ -534,16 +541,85 @@ export async function installInstalledProfileRegistry(
     }
     return completion.promise
   }
+  const controlSubscribers = new Map<string, Set<() => void>>()
+  const controlsChanged = (sessionId: string): void => {
+    for (const notify of controlSubscribers.get(sessionId) ?? []) notify()
+  }
+  const microGen = new AcpMicroGenerationManager(
+    ctx,
+    {
+      ctx,
+      readActiveAgent: (id) => activeAgents[id],
+      subprocess,
+      sessionOf: (sessionId) => acpSessionView(ctx, sessionStore?.get(sessionId), readFacts),
+      ledgerStore,
+      sidecar,
+      attachments,
+      resolveQuestions: resolveNativeQuestions,
+      projectExternalDelegation:
+        sidecar === undefined
+          ? undefined
+          : async (operation) => {
+              const projector = externalSubagentProjector
+              if (projector === undefined) throw new Error('ACP_SUBAGENT_PERSISTENCE_UNAVAILABLE')
+              await projector.withProjection(async (project) => {
+                await operation(async (observation, context) => {
+                  const store = sessionStore
+                  if (store === undefined) throw new Error('ACP_SUBAGENT_PARENT_UNAVAILABLE')
+                  const parent = store.get(context.parentDshSessionId)
+                  if (parent === undefined) throw new Error('ACP_SUBAGENT_PARENT_UNAVAILABLE')
+                  const result = await project(observation, {
+                    ...context,
+                    flushParent: async () =>
+                      await flushClosedParent(
+                        store,
+                        context.parentDshSessionId,
+                        parent,
+                        () => readFacts(parent).turnOpen,
+                      ),
+                  })
+                  return result?.childSessionId
+                })
+              })
+            },
+      log: (message, fields) => log.warn(message, fields ?? { operation: 'claude-draft-subagent-capability' }),
+      terminalJobs: (sessionId) => resolveTerminalJobs(ctx, sessionId),
+      readToolAdmission,
+      controlsChanged,
+      hostRoot: ctx.root,
+      qwenTaskJobs: (sessionId) => resolveQwenTaskJobs(ctx, sessionId),
+      continuity,
+      namedSteps,
+      getAntigravityLiveWriter: () => antigravityLiveWriter,
+      getSessions: () => sessionStore,
+      readReviewConfig: () => ({
+        enabled: config.aiApproval.get(),
+        devinModel: config.devinReviewModel.get(),
+      }),
+      listActiveProfileIds: () => [...registrations.keys()],
+    },
+    options.microGeneration === undefined
+      ? undefined
+      : {
+          ...(options.microGeneration.slotName === undefined ? {} : { slotName: options.microGeneration.slotName }),
+          ...(options.microGeneration.swappableEntryUrl === undefined
+            ? {}
+            : { swappableEntryUrl: options.microGeneration.swappableEntryUrl }),
+        },
+  )
+  try {
+    await microGen.initialize(options.microGeneration?.initialNamespace)
+    assertScopeActive(ctx)
+  } catch (error) {
+    await microGen.dispose().catch(() => undefined)
+    throw error
+  }
   installWorkingDirectoryGuard(
     ctx,
     (profileId) => profileAdapters.get(profileId),
     isForeignProvider,
     sidecar === undefined ? undefined : (sessionId) => sidecar.readLatestBinding(sessionId),
   )
-  const controlSubscribers = new Map<string, Set<() => void>>()
-  const controlsChanged = (sessionId: string): void => {
-    for (const notify of controlSubscribers.get(sessionId) ?? []) notify()
-  }
   // A turn finishing or a browser leaving the conversation does not dispose
   // the host session. Its actual teardown releases ACP processes and jobs.
   const disposeSessionRuntimeCleanup = installAcpSessionRuntimeCleanup(ctx, async (session) => {
@@ -813,68 +889,11 @@ export async function installInstalledProfileRegistry(
         if (config === undefined) continue
         let routeAdapter = profileAdapters.get(id)
         if (routeAdapter === undefined) {
-          routeAdapter = new AcpProfileAdapter(
-            id,
-            () => activeAgents[id],
-            subprocess,
-            (sessionId) => acpSessionView(ctx, sessionStore?.get(sessionId), readFacts),
-            ledgerStore,
-            undefined,
-            undefined,
-            sidecar,
-            attachments,
-            resolveNativeQuestions,
-            sidecar === undefined
-              ? undefined
-              : async (operation) => {
-                  const projector = externalSubagentProjector
-                  if (projector === undefined) throw new Error('ACP_SUBAGENT_PERSISTENCE_UNAVAILABLE')
-                  await projector.withProjection(async (project) => {
-                    await operation(async (observation, context) => {
-                      const store = sessionStore
-                      if (store === undefined) throw new Error('ACP_SUBAGENT_PARENT_UNAVAILABLE')
-                      const parent = store.get(context.parentDshSessionId)
-                      if (parent === undefined) throw new Error('ACP_SUBAGENT_PARENT_UNAVAILABLE')
-                      const result = await project(observation, {
-                        ...context,
-                        flushParent: async () =>
-                          await flushClosedParent(
-                            store,
-                            context.parentDshSessionId,
-                            parent,
-                            () => readFacts(parent).turnOpen,
-                          ),
-                      })
-                      return result?.childSessionId
-                    })
-                  })
-                },
-            (message, fields) => log.warn(message, fields ?? { operation: 'claude-draft-subagent-capability' }),
-            (sessionId) => resolveTerminalJobs(ctx, sessionId),
-            (sessionId, capabilities, wireProfile, schemas) =>
-              createDshToolBridge(ctx, sessionId, capabilities, wireProfile, schemas, readToolAdmission),
-            (sessionId, schemas) => toolBridgeKey(ctx, sessionId, schemas),
-            controlsChanged,
-            ctx.root,
-            (sessionId) => resolveQwenTaskJobs(ctx, sessionId),
-            continuity,
-            namedSteps,
-            () => antigravityLiveWriter,
-            () => sessionStore,
-          )
+          // Prepare profile adapter in the active micro-generation WITHOUT preempting
+          // LocalSettlementOwner until LLM registration succeeds.
+          microGen.prepareProfile(id)
+          routeAdapter = microGen.getOrCreateProxy(id, () => activeAgents[id])
           profileAdapters.set(id, routeAdapter)
-          if (antigravityLiveWriter !== undefined) {
-            void routeAdapter.antigravitySubagents?.bootstrapFromSidecar?.().catch((error: unknown) => {
-              log.warn(
-                `dsh-acp: antigravity subagent bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
-              )
-            })
-            void routeAdapter.antigravityMainSync?.bootstrapFromSidecar?.().catch((error: unknown) => {
-              log.warn(
-                `dsh-acp: antigravity main sync bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
-              )
-            })
-          }
           created.push(id)
         }
         const route = acpRouteId(id)
@@ -909,6 +928,24 @@ export async function installInstalledProfileRegistry(
         }
       }
       throw error
+    }
+    // Only now that LLM registration succeeded, activate LocalSettlementOwner sinks
+    // and bootstrap Antigravity watchers for newly created profiles.
+    for (const id of created) {
+      microGen.activateProfile(id)
+      const routeAdapter = profileAdapters.get(id)
+      if (routeAdapter !== undefined && antigravityLiveWriter !== undefined) {
+        void routeAdapter.antigravitySubagents?.bootstrapFromSidecar?.().catch((error: unknown) => {
+          log.warn(
+            `dsh-acp: antigravity subagent bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
+        void routeAdapter.antigravityMainSync?.bootstrapFromSidecar?.().catch((error: unknown) => {
+          log.warn(
+            `dsh-acp: antigravity main sync bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
+      }
     }
     for (const [id, handle] of registrations) {
       if (availableAgents[id] !== undefined) continue
@@ -988,6 +1025,7 @@ export async function installInstalledProfileRegistry(
         }
         profileAdapters.clear()
         while (retiringProfiles.size > 0) await Promise.allSettled([...retiringProfiles])
+        await microGen.dispose()
         await Promise.allSettled(projections)
       }),
     )
@@ -1015,25 +1053,46 @@ export async function installInstalledProfileRegistry(
   // This setup is synchronous; Remote reads never create or replace the scope.
   initializeNativeForkScope?.()
 
-  const refreshConfig = (): void => {
+  const refreshConfig = (initial = false): void => {
     if (disposed) return
     agents = structuredClone(config.agents.get())
-    onSettingsChange()
+    if (initial) {
+      try {
+        ensureRegistration()
+      } catch (error: unknown) {
+        log.error('dsh-acp: initial profile route registration failed', {
+          operation: 'registry-sync',
+          result: 'error',
+        })
+        log.error(error)
+        ready.promise.catch(() => undefined)
+        ready.reject(error)
+        throw error
+      }
+    } else {
+      onSettingsChange()
+    }
     const reviewEnabled = config.aiApproval.get()
     const devinModel = config.devinReviewModel.get()
-    for (const adapter of profileAdapters.values()) adapter.configureApprovalReview(reviewEnabled, devinModel)
+    microGen.configureApprovalReview(reviewEnabled, devinModel)
   }
-  refreshConfig()
+  try {
+    refreshConfig(true)
+  } catch (error) {
+    await disposeResources().catch(() => undefined)
+    throw error
+  }
   ready.resolve()
   if (sidecar !== undefined)
     installInheritedModelSelection(ctx, (provider) => {
       const id = acpAgentIdFromRoute(provider)
       return id === undefined ? undefined : profileAdapters.get(id)
     })
-  ctx.on('loader/volatile-update', refreshConfig)
+  ctx.on('loader/volatile-update', () => refreshConfig(false))
 
   return {
     ready: ready.promise,
+    generationSlot: microGen.slot,
     agents: () => new Map(Object.entries(agents)),
     resolveRoute(provider: string): AcpResolvedAgent | undefined {
       const id = acpAgentIdFromRoute(provider)
