@@ -20,7 +20,7 @@ import {
   type AgyPayloadStoreOptions,
   type ExternalizedPayloadItem,
 } from './agy-tmp-payload.ts'
-import { resolveAgyTranscriptPath } from '../../host/subagent/antigravity-watcher.ts'
+import { resolveAgyTranscriptPath } from '../process/agy-transcript-path.ts'
 import {
   HOOK_PASSTHROUGH,
   HOOK_UNAVAILABLE,
@@ -623,10 +623,19 @@ export class AcpSessionRuntime {
     })
   }
 
+  private createAgyPayloadStore(): AgySessionPayloadStore {
+    const options = this.options.agyPayloadStoreOptions
+    const onWarn = options?.onWarn ?? ((message: string) => this.options.onProcessWarn?.(message))
+    return new AgySessionPayloadStore({
+      ...options,
+      onWarn,
+    })
+  }
+
   constructor(private readonly options: AcpSessionRuntimeOptions) {
     this.cancelGraceMs = options.cancelGraceMs ?? ACP_CANCEL_SETTLE_GRACE_MS
     if (options.enableAgyPayloadStore === true || options.enableAgyLifecycleHooks === true) {
-      this.agyPayloadStore = new AgySessionPayloadStore(options.agyPayloadStoreOptions)
+      this.agyPayloadStore = this.createAgyPayloadStore()
     }
     if (options.enableAgyLifecycleHooks === true) {
       this.agyHookBridge = this.createAgyHookBridge()
@@ -843,7 +852,7 @@ export class AcpSessionRuntime {
       return result
     }
     if (this.agyLifecycleHooksActive && this.agyHookBridge !== undefined) {
-      const store = (this.agyPayloadStore ??= new AgySessionPayloadStore(this.options.agyPayloadStoreOptions))
+      const store = (this.agyPayloadStore ??= this.createAgyPayloadStore())
       const formatted = await store.formatSteerPayload(candidate.content)
       const result = await this.agyHookBridge.enqueueSteer(formatted.text, onDispatch, this.permissionSignal())
       if (result === 'injected') {
@@ -1789,7 +1798,7 @@ export class AcpSessionRuntime {
       this.agyHookBridge = this.createAgyHookBridge()
     }
     if ((this.options.enableAgyPayloadStore === true || lifecycleHooksEnabled) && this.agyPayloadStore?.closed) {
-      this.agyPayloadStore = new AgySessionPayloadStore(this.options.agyPayloadStoreOptions)
+      this.agyPayloadStore = this.createAgyPayloadStore()
     }
     const preToolHandler = policyAtLaunch
       ? (input: AgyPreToolUseInput, transportSignal: AbortSignal) =>

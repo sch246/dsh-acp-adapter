@@ -59,6 +59,7 @@ export interface PruneAgyPayloadDirOptions {
   readonly maxTotalBytes?: number | undefined
   readonly now?: (() => number) | undefined
   readonly force?: boolean | undefined
+  readonly onWarn?: ((message: string) => void) | undefined
 }
 
 export interface AgySessionPayloadStoreOptions {
@@ -70,6 +71,15 @@ export interface AgySessionPayloadStoreOptions {
   readonly maxTotalBytes?: number | undefined
   readonly now?: (() => number) | undefined
   readonly deleteOnClose?: boolean | undefined
+  readonly onWarn?: ((message: string) => void) | undefined
+}
+
+function isEnoentError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 export type AgyPayloadStoreOptions = AgySessionPayloadStoreOptions
@@ -110,7 +120,10 @@ export async function pruneAgyPayloadDir(options: PruneAgyPayloadDirOptions = {}
   let names: string[]
   try {
     names = await readdir(dir)
-  } catch {
+  } catch (error) {
+    if (!isEnoentError(error)) {
+      options.onWarn?.(`dsh-acp: failed to read AGY payload dir ${dir}: ${errorText(error)}`)
+    }
     return
   }
 
@@ -122,15 +135,20 @@ export async function pruneAgyPayloadDir(options: PruneAgyPayloadDirOptions = {}
       const st = await stat(fullPath)
       if (!st.isFile()) continue
       entries.push({ path: fullPath, mtimeMs: st.mtimeMs, size: st.size })
-    } catch {
-      // disappeared concurrently
+    } catch (error) {
+      // Disappeared concurrently is expected during pruning; report other I/O errors.
+      if (!isEnoentError(error)) {
+        options.onWarn?.(`dsh-acp: failed to stat AGY payload file ${fullPath}: ${errorText(error)}`)
+      }
     }
   }
 
   const kept: Array<{ path: string; mtimeMs: number; size: number }> = []
   for (const entry of entries) {
     if (ttlMs >= 0 && nowMs - entry.mtimeMs > ttlMs) {
-      await rm(entry.path, { force: true }).catch(() => undefined)
+      await rm(entry.path, { force: true }).catch((error: unknown) => {
+        options.onWarn?.(`dsh-acp: failed to remove expired AGY payload file ${entry.path}: ${errorText(error)}`)
+      })
       continue
     }
     kept.push(entry)
@@ -142,7 +160,9 @@ export async function pruneAgyPayloadDir(options: PruneAgyPayloadDirOptions = {}
   for (let i = 0; i < kept.length; i += 1) {
     const entry = kept[i]!
     if (i >= maxFiles || totalBytes + entry.size > maxTotalBytes) {
-      await rm(entry.path, { force: true }).catch(() => undefined)
+      await rm(entry.path, { force: true }).catch((error: unknown) => {
+        options.onWarn?.(`dsh-acp: failed to evict AGY payload file ${entry.path}: ${errorText(error)}`)
+      })
       continue
     }
     totalBytes += entry.size
@@ -162,6 +182,7 @@ export class AgySessionPayloadStore {
   private readonly maxTotalBytes: number
   private readonly now: (() => number) | undefined
   private readonly deleteOnClose: boolean
+  private readonly onWarn: ((message: string) => void) | undefined
   private readonly writtenFiles: string[] = []
 
   constructor(options: AgySessionPayloadStoreOptions = {}) {
@@ -173,6 +194,7 @@ export class AgySessionPayloadStore {
     this.maxTotalBytes = options.maxTotalBytes ?? DEFAULT_AGY_PAYLOAD_MAX_TOTAL_BYTES
     this.now = options.now
     this.deleteOnClose = options.deleteOnClose === true
+    this.onWarn = options.onWarn
   }
 
   async ensureDir(): Promise<string> {
@@ -200,7 +222,10 @@ export class AgySessionPayloadStore {
       maxFiles: this.maxFiles,
       maxTotalBytes: this.maxTotalBytes,
       now: this.now,
-    }).catch(() => undefined)
+      onWarn: this.onWarn,
+    }).catch((error: unknown) => {
+      this.onWarn?.(`dsh-acp: AGY payload prune failed: ${errorText(error)}`)
+    })
   }
 
   async writeTextFile(prefix: string, text: string): Promise<string> {
@@ -367,7 +392,13 @@ export class AgySessionPayloadStore {
     this.creating = undefined
     if (this.deleteOnClose && this.writtenFiles.length > 0) {
       const files = this.writtenFiles.splice(0)
-      await Promise.all(files.map((filePath) => rm(filePath, { force: true }).catch(() => undefined)))
+      await Promise.all(
+        files.map((filePath) =>
+          rm(filePath, { force: true }).catch((error: unknown) => {
+            this.onWarn?.(`dsh-acp: failed to delete AGY payload file on close ${filePath}: ${errorText(error)}`)
+          }),
+        ),
+      )
     }
   }
 }

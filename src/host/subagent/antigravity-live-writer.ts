@@ -106,7 +106,7 @@ export interface SyncAgyStepsOptions {
 }
 
 export interface AntigravityLiveSubagentWriterDeps {
-  readonly ctx?: { get?: (name: string) => unknown } | undefined
+  readonly ctx?: { get?: (name: string, strict?: boolean) => unknown } | undefined
   readonly sidecar: AcpSidecar
   readonly persistence: SessionPersistence
   readonly sessions: {
@@ -497,14 +497,22 @@ export class AntigravityLiveSubagentWriter {
     this.onPeerMessageSent = deps.onPeerMessageSent
   }
 
+  private warn(message: string, fields?: Record<string, unknown>): void {
+    this.log?.warn?.(message, fields)
+  }
+
   private getSessionController():
     | { setExternalObservedRunning?: (id: SessionId, running: boolean) => void }
     | undefined {
+    if (typeof this.ctx?.get !== 'function') return undefined
     try {
-      return this.ctx?.get?.('sessionController') as
+      return this.ctx.get('sessionController', false) as
         | { setExternalObservedRunning?: (id: SessionId, running: boolean) => void }
         | undefined
-    } catch {
+    } catch (error) {
+      this.warn(
+        `dsh-acp: failed to resolve sessionController service: ${error instanceof Error ? error.message : String(error)}`,
+      )
       return undefined
     }
   }
@@ -513,18 +521,26 @@ export class AntigravityLiveSubagentWriter {
     if (this.disposed && running) return
     const was = this.runningSessions.has(dshChildSessionId)
     if (running === was) return
+    const controller = this.getSessionController()
+    if (typeof controller?.setExternalObservedRunning !== 'function') return
     if (running) this.runningSessions.add(dshChildSessionId)
     else this.runningSessions.delete(dshChildSessionId)
     try {
-      this.getSessionController()?.setExternalObservedRunning?.(SessionId(dshChildSessionId), running)
-    } catch {
-      /* sessionController optional in unit tests */
+      controller.setExternalObservedRunning(SessionId(dshChildSessionId), running)
+    } catch (error) {
+      // Revert local tracking so a subsequent update can retry, and surface the fault.
+      if (was) this.runningSessions.add(dshChildSessionId)
+      else this.runningSessions.delete(dshChildSessionId)
+      this.warn(
+        `dsh-acp: failed to update external running state (${String(running)}) for ${dshChildSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
   }
 
   private enqueue<T>(vendorChildId: string, task: () => Promise<T>): Promise<T | undefined> {
     if (this.disposed) return Promise.resolve(undefined)
     const prev = this.queues.get(vendorChildId) ?? Promise.resolve()
+    // Keep queue isolated across consecutive tasks; callers observe or log the returned promise.
     const next = prev
       .catch(() => undefined)
       .then(() => {
@@ -660,7 +676,11 @@ export class AntigravityLiveSubagentWriter {
           session = prepared
         } catch (error) {
           if (!entered) {
-            await handle.close().catch(() => undefined)
+            await handle.close().catch((closeError: unknown) => {
+              this.warn(
+                `dsh-acp: failed to close persistence handle during rollback for ${record.dshChildSessionId}: ${closeError instanceof Error ? closeError.message : String(closeError)}`,
+              )
+            })
           }
           throw error
         }
@@ -738,7 +758,11 @@ export class AntigravityLiveSubagentWriter {
           session = prepared
         } catch (error) {
           if (!entered) {
-            await createHandle.close().catch(() => undefined)
+            await createHandle.close().catch((closeError: unknown) => {
+              this.warn(
+                `dsh-acp: failed to close newly created persistence handle during rollback for ${record.dshChildSessionId}: ${closeError instanceof Error ? closeError.message : String(closeError)}`,
+              )
+            })
           }
           throw error
         }
@@ -802,8 +826,10 @@ export class AntigravityLiveSubagentWriter {
           await this.publishChild(session.header, boundedText(freshRecord.label || 'Subagent', 256))
           state.catalogPublished = true
           stateDirty = true
-        } catch {
-          /* retry on next tick */
+        } catch (error) {
+          this.warn(
+            `dsh-acp: antigravity live child catalog publish retry failed for ${freshRecord.dshChildSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+          )
         }
       }
 
@@ -1126,8 +1152,10 @@ export class AntigravityLiveSubagentWriter {
           this.ownedDetachers.delete(freshRecord.dshChildSessionId)
           try {
             await detach()
-          } catch {
-            /* ignore */
+          } catch (error) {
+            this.warn(
+              `dsh-acp: failed to detach bootstrapped agy child session ${freshRecord.dshChildSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+            )
           }
         }
       }
@@ -1218,12 +1246,18 @@ export class AntigravityLiveSubagentWriter {
     for (const [id, detach] of [...this.ownedDetachers.entries()]) {
       const live = this.sessions.get(SessionId(id))
       if (live !== undefined) {
-        await this.sessions.flush(live).catch(() => undefined)
+        await this.sessions.flush(live).catch((error: unknown) => {
+          this.warn(
+            `dsh-acp: failed to flush agy child session ${id} during close: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
       }
       try {
         await detach()
-      } catch {
-        /* best effort teardown */
+      } catch (error) {
+        this.warn(
+          `dsh-acp: failed to detach agy child session ${id} during close: ${error instanceof Error ? error.message : String(error)}`,
+        )
       }
     }
     this.ownedDetachers.clear()

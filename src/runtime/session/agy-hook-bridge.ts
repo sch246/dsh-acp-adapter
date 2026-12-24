@@ -120,8 +120,10 @@ export class AgyHookBridge {
         subagentWaiting: this.phase === 'waiting_subagents',
         forcedContinuations: this.forcedContinuations,
       })
-    } catch {
-      /* best effort */
+    } catch (error) {
+      this.onWarn?.(
+        `AGY hook bridge state listener failed for phase "${this.phase}": ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
   }
 
@@ -173,8 +175,11 @@ export class AgyHookBridge {
     for (const entry of batch) {
       try {
         entry.onDispatch?.()
-      } catch {
+      } catch (error) {
         // If projection handoff throws before sending to AGY, abort this entry safely.
+        this.onWarn?.(
+          `AGY hook steer dispatch callback failed; falling back to promptRequired: ${error instanceof Error ? error.message : String(error)}`,
+        )
         entry.resolve('promptRequired')
         continue
       }

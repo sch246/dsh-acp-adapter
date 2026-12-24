@@ -362,7 +362,11 @@ export async function installInstalledProfileRegistry(
                     for (const adapter of profileAdapters.values()) {
                       void adapter.antigravitySubagents
                         ?.wakePeerOrChild?.(targetVendorId, parentDshSessionId)
-                        .catch(() => undefined)
+                        .catch((error: unknown) => {
+                          log.warn(
+                            `dsh-acp: failed to wake antigravity peer/child ${targetVendorId}: ${error instanceof Error ? error.message : String(error)}`,
+                          )
+                        })
                     }
                   },
                 })
@@ -391,8 +395,16 @@ export async function installInstalledProfileRegistry(
             .finally(() => {
               // Hydrate persisted & historical Antigravity subagents and main-session sync right after repair finishes
               for (const adapter of profileAdapters.values()) {
-                void adapter.antigravitySubagents?.bootstrapFromSidecar?.().catch(() => undefined)
-                void adapter.antigravityMainSync?.bootstrapFromSidecar?.().catch(() => undefined)
+                void adapter.antigravitySubagents?.bootstrapFromSidecar?.().catch((error: unknown) => {
+                  log.warn(
+                    `dsh-acp: antigravity subagent bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+                  )
+                })
+                void adapter.antigravityMainSync?.bootstrapFromSidecar?.().catch((error: unknown) => {
+                  log.warn(
+                    `dsh-acp: antigravity main sync bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+                  )
+                })
               }
             })
           childCtx.effect(function* () {
@@ -400,7 +412,11 @@ export async function installInstalledProfileRegistry(
             if (catalog !== undefined) yield catalog.dispose
             yield childCtx.effect(() => async () => {
               if (antigravityLiveWriter === agyLiveWriter) antigravityLiveWriter = undefined
-              await agyLiveWriter?.close().catch(() => undefined)
+              await agyLiveWriter?.close().catch((error: unknown) => {
+                log.warn(
+                  `dsh-acp: antigravity live writer close failed: ${error instanceof Error ? error.message : String(error)}`,
+                )
+              })
               if (externalSubagentProjector === projector) externalSubagentProjector = undefined
               await projector.close()
               projectionOwners.delete(projector)
@@ -848,8 +864,16 @@ export async function installInstalledProfileRegistry(
           )
           profileAdapters.set(id, routeAdapter)
           if (antigravityLiveWriter !== undefined) {
-            void routeAdapter.antigravitySubagents?.bootstrapFromSidecar?.().catch(() => undefined)
-            void routeAdapter.antigravityMainSync?.bootstrapFromSidecar?.().catch(() => undefined)
+            void routeAdapter.antigravitySubagents?.bootstrapFromSidecar?.().catch((error: unknown) => {
+              log.warn(
+                `dsh-acp: antigravity subagent bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+              )
+            })
+            void routeAdapter.antigravityMainSync?.bootstrapFromSidecar?.().catch((error: unknown) => {
+              log.warn(
+                `dsh-acp: antigravity main sync bootstrap failed: ${error instanceof Error ? error.message : String(error)}`,
+              )
+            })
           }
           created.push(id)
         }

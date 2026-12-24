@@ -9,16 +9,21 @@
  * continuation, and peer-to-peer subagent tracking).
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ExternalDelegationObservation } from '../../domain/subagent/external-delegation.ts'
 import type { AcpSidecar } from '../../persistence/sidecar.ts'
+import {
+  resolveAgyBrainRoot,
+  resolveAgyFullTranscriptPath,
+  resolveAgyTranscriptPath,
+} from '../../runtime/process/agy-transcript-path.ts'
 import {
   unquoteTranscriptArg,
   type AntigravityLiveSubagentWriter,
   type NormalizedAgyStep,
 } from './antigravity-live-writer.ts'
+
+export { resolveAgyBrainRoot, resolveAgyFullTranscriptPath, resolveAgyTranscriptPath }
 
 const FAST_POLL_MS = 500
 const IDLE_POLL_MS = 3_000
@@ -95,26 +100,12 @@ export interface AntigravitySubagentTrackerDeps {
   readonly brainRoot?: string | undefined
 }
 
-export function resolveAgyBrainRoot(): string {
-  const configured = process.env.AGY_BRAIN_ROOT?.trim()
-  if (configured && path.isAbsolute(configured)) return configured
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain')
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT'
 }
 
-export function resolveAgyTranscriptPath(
-  conversationId: string,
-  brainRoot = resolveAgyBrainRoot(),
-): string | undefined {
-  if (typeof conversationId !== 'string' || !UUID_RE.test(conversationId)) return undefined
-  return path.join(brainRoot, conversationId, '.system_generated', 'logs', 'transcript.jsonl')
-}
-
-export function resolveAgyFullTranscriptPath(
-  conversationId: string,
-  brainRoot = resolveAgyBrainRoot(),
-): string | undefined {
-  if (typeof conversationId !== 'string' || !UUID_RE.test(conversationId)) return undefined
-  return path.join(brainRoot, conversationId, '.system_generated', 'logs', 'transcript_full.jsonl')
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
@@ -124,6 +115,7 @@ export function resolveAgyFullTranscriptPath(
 export class SafeJsonlTailer {
   readonly filePath: string
   readonly fullFilePath: string | undefined
+  private readonly onWarn: ((message: string) => void) | undefined
   private offset = 0
   private inode: number | undefined
   lastMtimeMs = 0
@@ -131,19 +123,38 @@ export class SafeJsonlTailer {
   private remainder: Buffer = Buffer.alloc(0)
   private lines: JsonlTailRecord[] = []
   private readonly fullLineCache = new Map<number, Record<string, unknown>>()
+  private readonly lastIoErrorByOp = new Map<string, string>()
   private fullTranscriptLines?: string[]
   private fullTranscriptStamp?: string
 
-  constructor(filePath: string, fullFilePath?: string) {
+  constructor(filePath: string, fullFilePath?: string, onWarn?: (message: string) => void) {
     this.filePath = filePath
     this.fullFilePath = fullFilePath
+    this.onWarn = onWarn
+  }
+
+  private warnIoOnce(opKey: string, error: unknown, message: string): void {
+    const signature = errorMessage(error)
+    if (this.lastIoErrorByOp.get(opKey) === signature) return
+    this.lastIoErrorByOp.set(opKey, signature)
+    this.onWarn?.(message)
+  }
+
+  private clearIoError(opKey: string): void {
+    this.lastIoErrorByOp.delete(opKey)
   }
 
   hasFileChanged(): boolean {
     let st
     try {
       st = statSync(this.filePath)
-    } catch {
+      this.clearIoError('stat')
+    } catch (error) {
+      if (isEnoent(error)) {
+        this.clearIoError('stat')
+      } else {
+        this.warnIoOnce('stat', error, `dsh-acp: failed to stat transcript ${this.filePath}: ${errorMessage(error)}`)
+      }
       return false
     }
     return st.ino !== this.inode || st.size !== this.lastSize || st.mtimeMs !== this.lastMtimeMs
@@ -157,13 +168,20 @@ export class SafeJsonlTailer {
     this.remainder = Buffer.alloc(0)
     this.lines = []
     this.fullLineCache.clear()
+    this.lastIoErrorByOp.clear()
   }
 
   poll(): { changed: boolean; records: readonly JsonlTailRecord[] } {
     let st
     try {
       st = statSync(this.filePath)
-    } catch {
+      this.clearIoError('stat')
+    } catch (error) {
+      if (isEnoent(error)) {
+        this.clearIoError('stat')
+      } else {
+        this.warnIoOnce('stat', error, `dsh-acp: failed to stat transcript ${this.filePath}: ${errorMessage(error)}`)
+      }
       return { changed: false, records: this.lines }
     }
     if (this.inode !== undefined && (st.ino !== this.inode || st.size < this.offset)) {
@@ -186,14 +204,20 @@ export class SafeJsonlTailer {
         if (n <= 0) break
         bytesRead += n
       }
-    } catch {
+      this.clearIoError('read')
+    } catch (error) {
+      if (isEnoent(error)) {
+        this.clearIoError('read')
+      } else {
+        this.warnIoOnce('read', error, `dsh-acp: failed to read transcript ${this.filePath}: ${errorMessage(error)}`)
+      }
       return { changed: false, records: this.lines }
     } finally {
       if (fd !== undefined) {
         try {
           closeSync(fd)
         } catch {
-          /* ignore */
+          /* fd close during read teardown */
         }
       }
     }
@@ -218,8 +242,11 @@ export class SafeJsonlTailer {
         const hydrated = this.hydrateIfTruncated(lineIndex, parsed)
         this.lines.push({ lineIndex, obj: hydrated })
         appended = true
-      } catch {
+      } catch (error) {
         // Corrupt line inside an already newline-terminated slot; skip without losing offset
+        this.onWarn?.(
+          `dsh-acp: skipped malformed JSONL line in ${this.filePath} at index ${this.lines.length}: ${errorMessage(error)}`,
+        )
       }
     }
     this.remainder = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0)
@@ -272,11 +299,21 @@ export class SafeJsonlTailer {
         }
       }
       if (fullObj) {
+        this.clearIoError(`hydrate:${lineIndex}`)
         this.fullLineCache.set(lineIndex, fullObj)
         return fullObj
       }
-    } catch {
-      /* fallback to compact line */
+      this.clearIoError(`hydrate:${lineIndex}`)
+    } catch (error) {
+      if (isEnoent(error)) {
+        this.clearIoError(`hydrate:${lineIndex}`)
+      } else {
+        this.warnIoOnce(
+          `hydrate:${lineIndex}`,
+          error,
+          `dsh-acp: failed to hydrate truncated transcript line ${lineIndex} from ${this.fullFilePath}: ${errorMessage(error)}`,
+        )
+      }
     }
     return obj
   }
@@ -487,7 +524,11 @@ export class AntigravitySubagentTracker {
             isBootstrap: true,
             fileMtimeMs: entry.tailer.lastMtimeMs,
           })
-          .catch(() => undefined)
+          .catch((error: unknown) => {
+            this.warn(
+              `dsh-acp: failed to sync bootstrapped agy child ${rec.vendorChildId}: ${errorMessage(error)}`,
+            )
+          })
       }
     }
     try {
@@ -509,7 +550,9 @@ export class AntigravitySubagentTracker {
       )
     }
     this.ensureTimers()
-    await this.pollFast().catch(() => undefined)
+    await this.pollFast().catch((error: unknown) => {
+      this.warn(`dsh-acp: antigravity subagent initial poll failed: ${errorMessage(error)}`)
+    })
   }
 
   async adoptHistoricalChildrenForParent(info: {
@@ -550,18 +593,24 @@ export class AntigravitySubagentTracker {
           /* ignore non-JSON detail */
         }
       }
-    } catch {
-      /* best effort */
+    } catch (error) {
+      this.warn(
+        `dsh-acp: failed to read activity snapshot for legacy agy child adoption (${info.dshSessionId}): ${errorMessage(error)}`,
+      )
     }
 
-    const tailer = new SafeJsonlTailer(parentTranscript, parentFull)
+    const tailer = new SafeJsonlTailer(parentTranscript, parentFull, (msg) => this.warn(msg))
     const { records } = tailer.poll()
     const spawns = extractParentSpawnRecords(records)
     for (const sp of spawns) {
       const vendorId = sp.conversationId.toLowerCase()
       const childPath = resolveAgyTranscriptPath(vendorId, this.brainRoot)
       if (!childPath || !existsSync(childPath)) continue
-      const childTailer = new SafeJsonlTailer(childPath, resolveAgyFullTranscriptPath(vendorId, this.brainRoot))
+      const childTailer = new SafeJsonlTailer(
+        childPath,
+        resolveAgyFullTranscriptPath(vendorId, this.brainRoot),
+        (msg) => this.warn(msg),
+      )
       const initialSteps = normalizeAgyTranscriptSteps(childTailer.poll().records)
       await w
         .registerChild({
@@ -592,7 +641,10 @@ export class AntigravitySubagentTracker {
           isBootstrap: true,
           fileMtimeMs: childTailer.lastMtimeMs,
         })
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          this.warn(`dsh-acp: failed to sync historical agy child ${vendorId}: ${errorMessage(error)}`)
+          return undefined
+        })
       if (res) {
         entry.lastTurnOpen = res.turnOpen === true
       }
@@ -620,7 +672,9 @@ export class AntigravitySubagentTracker {
           if (onlyIfOpen && !entry.lastTurnOpen) continue
           entry.hotUntil = 0
           entry.lastTurnOpen = false
-          await w.markChildTerminated(vendorId, { kind: sig.kind, message: sig.message }).catch(() => undefined)
+          await w.markChildTerminated(vendorId, { kind: sig.kind, message: sig.message }).catch((error: unknown) => {
+            this.warn(`dsh-acp: failed to mark agy child ${vendorId} terminated: ${errorMessage(error)}`)
+          })
         }
       } else if (sig.vendorChildId) {
         const entry = this.children.get(sig.vendorChildId)
@@ -629,7 +683,11 @@ export class AntigravitySubagentTracker {
           entry.hotUntil = 0
           entry.lastTurnOpen = false
         }
-        await w.markChildTerminated(sig.vendorChildId, { kind: sig.kind, message: sig.message }).catch(() => undefined)
+        await w
+          .markChildTerminated(sig.vendorChildId, { kind: sig.kind, message: sig.message })
+          .catch((error: unknown) => {
+            this.warn(`dsh-acp: failed to mark agy child ${sig.vendorChildId} terminated: ${errorMessage(error)}`)
+          })
       }
     }
   }
@@ -655,7 +713,7 @@ export class AntigravitySubagentTracker {
         bindingGeneration: meta.bindingGeneration ?? 1,
         cwd: meta.parentCwd,
         delegationDepth: meta.parentDelegationDepth ?? 0,
-        tailer: new SafeJsonlTailer(transcriptPath, fullPath),
+        tailer: new SafeJsonlTailer(transcriptPath, fullPath, (msg) => this.warn(msg)),
         knownChildIds: new Set(),
         seenTerminationKeys: new Set(),
       }
@@ -713,7 +771,9 @@ export class AntigravitySubagentTracker {
       startedAt: info.startedAt ?? Date.now(),
     })
     this.ensureTimers()
-    void this.pollFast().catch(() => undefined)
+    void this.pollFast().catch((error: unknown) => {
+      this.warn(`dsh-acp: antigravity subagent poll after trackToolCall failed: ${errorMessage(error)}`)
+    })
   }
 
   onToolCallResult(anchorOrToolId: string, maybeToolId?: string, maybeStatus?: unknown, rawOutput?: unknown): void {
@@ -733,7 +793,9 @@ export class AntigravitySubagentTracker {
       this.pendingSpawns.delete(toolCallId)
       void this.bindSpawnedChild(directId, pending)
     } else {
-      void this.pollFast().catch(() => undefined)
+      void this.pollFast().catch((error: unknown) => {
+        this.warn(`dsh-acp: antigravity subagent poll after tool result failed: ${errorMessage(error)}`)
+      })
     }
   }
 
@@ -808,14 +870,19 @@ export class AntigravitySubagentTracker {
             transcriptPath: childPath,
             createdAt: Date.now(),
           })
-          .catch(() => undefined)
+          .catch((error: unknown) => {
+            this.warn(`dsh-acp: failed to register woken agy child ${vendorId}: ${errorMessage(error)}`)
+            return undefined
+          })
       }
     }
     const entry = this.ensureChildTracked(vendorId, existing?.parentDshSessionId ?? parentDshSessionId, true)
     entry.hotUntil = Date.now() + WAKE_HOT_MS
     w.signalWakeRunning(vendorId)
     this.ensureTimers()
-    await this.pollSingleChild(vendorId, entry).catch(() => undefined)
+    await this.pollSingleChild(vendorId, entry).catch((error: unknown) => {
+      this.warn(`dsh-acp: failed to poll woken agy child ${vendorId}: ${errorMessage(error)}`)
+    })
   }
 
   private ensureChildTracked(vendorId: string, parentDshSessionId?: string, hot = false): WatchedChildEntry {
@@ -827,7 +894,7 @@ export class AntigravitySubagentTracker {
       entry = {
         vendorChildId: id,
         parentDshSessionId,
-        tailer: new SafeJsonlTailer(transcriptPath, fullPath),
+        tailer: new SafeJsonlTailer(transcriptPath, fullPath, (msg) => this.warn(msg)),
         hotUntil: hot ? Date.now() + WAKE_HOT_MS : 0,
         lastTurnOpen: false,
       }
@@ -868,20 +935,26 @@ export class AntigravitySubagentTracker {
     const entry = this.ensureChildTracked(id, pending.dshSessionId, true)
     w.signalWakeRunning(id)
     this.ensureTimers()
-    await this.pollSingleChild(id, entry).catch(() => undefined)
+    await this.pollSingleChild(id, entry).catch((error: unknown) => {
+      this.warn(`dsh-acp: failed to poll newly bound agy child ${id}: ${errorMessage(error)}`)
+    })
   }
 
   private ensureTimers(): void {
     if (this.disposed) return
     if (!this.fastTimer) {
       this.fastTimer = setInterval(() => {
-        void this.pollFast().catch(() => undefined)
+        void this.pollFast().catch((error: unknown) => {
+          this.warn(`dsh-acp: antigravity subagent fast poll failed: ${errorMessage(error)}`)
+        })
       }, FAST_POLL_MS)
       this.fastTimer.unref?.()
     }
     if (!this.idleTimer) {
       this.idleTimer = setInterval(() => {
-        void this.pollIdle().catch(() => undefined)
+        void this.pollIdle().catch((error: unknown) => {
+          this.warn(`dsh-acp: antigravity subagent idle poll failed: ${errorMessage(error)}`)
+        })
       }, IDLE_POLL_MS)
       this.idleTimer.unref?.()
     }
@@ -994,8 +1067,10 @@ export class AntigravitySubagentTracker {
           vendorChildId: vendorId,
           dshChildSessionId: result.dshChildSessionId,
         })
-      } catch {
-        /* best effort */
+      } catch (error) {
+        this.warn(
+          `dsh-acp: onChildSettled callback failed for agy child ${vendorId}: ${errorMessage(error)}`,
+        )
       }
     }
   }
@@ -1040,7 +1115,9 @@ export class AntigravitySubagentTracker {
   }
 
   markTurnEnded(_turnToken?: string, _committedBinding?: unknown): void {
-    void this.pollFast().catch(() => undefined)
+    void this.pollFast().catch((error: unknown) => {
+      this.warn(`dsh-acp: antigravity subagent poll after turn end failed: ${errorMessage(error)}`)
+    })
   }
 
   dispose(): void {

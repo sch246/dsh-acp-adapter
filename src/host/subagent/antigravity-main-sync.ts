@@ -23,12 +23,11 @@ import type { NormalizedAgyStep } from './antigravity-live-writer.ts'
 
 type AssistantContentBlock = AssistantMessage['content'][number]
 import {
-  SafeJsonlTailer,
-  normalizeAgyTranscriptSteps,
   resolveAgyBrainRoot,
   resolveAgyFullTranscriptPath,
   resolveAgyTranscriptPath,
-} from './antigravity-watcher.ts'
+} from '../../runtime/process/agy-transcript-path.ts'
+import { SafeJsonlTailer, normalizeAgyTranscriptSteps } from './antigravity-watcher.ts'
 
 function unquoteTranscriptArg(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw
@@ -378,6 +377,7 @@ export class AntigravityMainTranscriptSync {
   private enqueue(dshSessionId: string, task: () => Promise<MainSyncResult>): Promise<MainSyncResult> {
     if (this.disposed) return Promise.resolve({ checkpoints: 0, externalTurns: 0, watermark: -1 })
     const prev = this.queues.get(dshSessionId) ?? Promise.resolve()
+    // Keep queue isolated across consecutive tasks; callers observe or log the returned promise.
     const next = prev
       .catch(() => undefined)
       .then(() => {
@@ -411,8 +411,10 @@ export class AntigravityMainTranscriptSync {
         lastSyncedStepIndex: stepIndex,
         updatedAt: Date.now(),
       })
-    } catch {
-      /* best effort */
+    } catch (error) {
+      this.log?.(
+        `dsh-acp: failed to persist agy main sync watermark for ${dshSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
   }
 
@@ -425,7 +427,11 @@ export class AntigravityMainTranscriptSync {
       entry = {
         dshSessionId,
         acpSessionId,
-        tailer: new SafeJsonlTailer(transcriptPath, resolveAgyFullTranscriptPath(acpSessionId, this.brainRoot)),
+        tailer: new SafeJsonlTailer(
+          transcriptPath,
+          resolveAgyFullTranscriptPath(acpSessionId, this.brainRoot),
+          (message) => this.log?.(message),
+        ),
       }
       this.watched.set(dshSessionId, entry)
     }
@@ -742,7 +748,11 @@ export class AntigravityMainTranscriptSync {
         if (!binding || binding.provider !== `acp-${this.profileId}`) continue
         if (typeof binding.agentSessionId !== 'string' || !UUID_RE.test(binding.agentSessionId)) continue
         this.watchSession(entry.dshSessionId, binding.agentSessionId)
-        await this.syncSession(entry.dshSessionId, binding.agentSessionId).catch(() => undefined)
+        await this.syncSession(entry.dshSessionId, binding.agentSessionId).catch((error: unknown) => {
+          this.log?.(
+            `dsh-acp: antigravity main sync bootstrap failed for ${entry.dshSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
       }
     } catch (error) {
       this.log?.(
@@ -755,7 +765,11 @@ export class AntigravityMainTranscriptSync {
   private ensureTimer(): void {
     if (this.disposed || this.timer !== undefined || this.watched.size === 0) return
     this.timer = setInterval(() => {
-      void this.pollAll().catch(() => undefined)
+      void this.pollAll().catch((error: unknown) => {
+        this.log?.(
+          `dsh-acp: antigravity main sync poll failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      })
     }, SYNC_POLL_MS)
     this.timer.unref?.()
   }
@@ -768,7 +782,11 @@ export class AntigravityMainTranscriptSync {
         if (this.disposed) break
         if (this.isSessionBusy(dshSessionId)) continue
         if (!entry.tailer.hasFileChanged()) continue
-        await this.syncSession(dshSessionId, entry.acpSessionId).catch(() => undefined)
+        await this.syncSession(dshSessionId, entry.acpSessionId).catch((error: unknown) => {
+          this.log?.(
+            `dsh-acp: antigravity main sync failed for ${dshSessionId}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
       }
     } finally {
       this.polling = false

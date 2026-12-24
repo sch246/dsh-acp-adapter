@@ -171,7 +171,8 @@ function assistantProvider(event: { readonly type: string; readonly data: unknow
   const message = record(event.data.message) ? event.data.message : event.data
   const source = record(message.source) ? message.source : undefined
   if (source?.kind === 'model' && typeof source.provider === 'string') return source.provider
-  return acpReplayPayloadOf(event)?.profileId
+  const replayProfileId = acpReplayPayloadOf(event)?.profileId
+  return replayProfileId === undefined ? undefined : `acp-${replayProfileId}`
 }
 
 export function createAcpEffectiveRouteDefinition(): ConversationNodeDefinition<AcpEffectiveRouteState> {
