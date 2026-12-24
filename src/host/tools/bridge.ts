@@ -43,6 +43,7 @@ import { createTeamToolContext } from '../teams/tool-context.ts'
 import { DEFERRED_WAIT_TEXT, DeferredWaitReceipts } from './deferred-wait-receipts.ts'
 import { redactSecretText } from '../../contract/redaction.ts'
 import { createAcpLogger } from '../../domain/observability/logging.ts'
+import { watchServiceChanges } from '../kernel-seam.ts'
 import { toolDiscoveryInstructions } from '../../agents/compatibility.ts'
 
 const TEAM_TOOLS = [
@@ -1722,11 +1723,6 @@ export async function createDshToolBridge(
       if (disposed === agent) void lease.close()
     }),
   )
-  listeners.push(
-    ctx.on('internal/service', (name) => {
-      if (!['subagents', 'agents', 'tools'].includes(name)) return
-      refreshDirectory()
-    }),
-  )
+  listeners.push(watchServiceChanges(ctx, ['subagents', 'agents', 'tools'], refreshDirectory))
   return lease
 }

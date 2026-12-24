@@ -43,6 +43,7 @@ import { HandoffPickerDefault } from '../handoff/picker-default.ts'
 import { auditTimelineRowOf } from './audit-row.ts'
 import { installAcpBackendGuard } from './backend-guard.ts'
 import { NamedModelSteps } from './named-model-compaction.ts'
+import { assertScopeActive } from '../kernel-seam.ts'
 import { retryModelSwitchInput } from './retry-model-switch-input.ts'
 import { createNativeForkRegistrar } from './native-fork.ts'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -262,7 +263,7 @@ export async function installInstalledProfileRegistry(
   ensureHostLiveDiagnostics(ctx)
   const continuity = ensureHostContinuity(ctx)
   const executionFacts = await ctx.plugin(AcpSessionFacts)
-  ctx.fiber.assertActive()
+  assertScopeActive(ctx)
   const registrations = new Map<string, AdapterRegistrationHandle>()
   let routeGenerations = new Map<string, { identity: string; generation: string }>()
   const ownsProvider = (provider: string): boolean => {
@@ -272,7 +273,7 @@ export async function installInstalledProfileRegistry(
   const isForeignProvider = (provider: string): boolean =>
     !ownsProvider(provider) && ctx.llm.listProviders().some((row) => row.id === provider)
   await installAcpForkTools(ctx, ownsProvider)
-  ctx.fiber.assertActive()
+  assertScopeActive(ctx)
   const readFacts = sessionFactsReader(ctx)
   const readToolAdmission = installStepToolAdmissions(ctx)
   const toolBridgeKey = createDshToolBridgeKey(readToolAdmission)

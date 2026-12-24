@@ -13,10 +13,11 @@
  * @module @zaimokuza/dsh-acp-adapter/host/composition/subprocess
  */
 
-import { Context } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import { createRequire } from 'node:module'
 import { ACP_SUBPROCESS_UNAVAILABLE_MESSAGE, narrowSubprocessSeam } from '../../runtime/process/subprocess.ts'
 import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.ts'
+import { getServiceProviderMeta } from '../kernel-seam.ts'
 
 /**
  * 解析一次 `ctx.subprocess`。宿主 composition 必须加载 subprocess-local provider
@@ -37,12 +38,11 @@ function isHostLocal(ctx: Context, provider: unknown): boolean {
   if (!provider || typeof provider !== 'object') return false
   const ctor: unknown = Object.getPrototypeOf(provider)?.constructor
   if (typeof ctor !== 'function' || ctor.name !== 'LocalSubprocessRuntime') return false
-  const isolate = ctx[Context.isolate]?.subprocess
-  const entry = isolate && ctx.reflect?.store[isolate]?.ctx.fiber.entry
-  if (entry?.options.name === '@deepseek-ai/dsh-subprocess-local') {
+  const providerMeta = getServiceProviderMeta(ctx, 'subprocess')
+  if (providerMeta?.pluginName === '@deepseek-ai/dsh-subprocess-local') {
     // Loader owns the actual namespace, including a source scaffold or an HMR replacement.
     // Child providers inherit an entry; spelling the same constructor name does not confer its identity.
-    const loaded = entry.moduleNamespace
+    const loaded = providerMeta.moduleNamespace
     return (
       loaded === ctor ||
       (typeof loaded === 'object' &&

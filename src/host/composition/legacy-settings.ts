@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { parse } from 'yaml'
 import { acpSettingsSchema, type AcpSettings } from './config.ts'
+import { getSelfPluginEntry } from '../kernel-seam.ts'
 
 async function readOptional(path: string): Promise<string | undefined> {
   try {
@@ -37,7 +38,7 @@ export function installLegacySettingsImport(ctx: Context): void {
     void child.root.loader
       .await()
       .then(async () => {
-        const entry = ctx.fiber.entry
+        const entry = getSelfPluginEntry(ctx)
         if (disposed || entry === undefined) return
         const identity = createHash('sha256')
           .update(JSON.stringify([child.profileContext.dir, entry.options.id]))

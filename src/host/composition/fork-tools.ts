@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
+import { assertScopeActive } from '../kernel-seam.ts'
 
 const forkTurnSchema = z.object({ completed: z.boolean(), active: z.boolean() })
 type ForkTurnState = z.infer<typeof forkTurnSchema>
@@ -29,7 +30,7 @@ const forkTurnProjection = {
  */
 export async function installAcpForkTools(ctx: Context, ownsProvider: (provider: string) => boolean): Promise<void> {
   const projection = await ctx.sessionProjections.register(forkTurnProjection)
-  ctx.fiber.assertActive()
+  assertScopeActive(ctx)
   ctx.inject(['tools'], (child) => {
     child.tools.guard((exec) => {
       if (exec.agent === undefined || exec.name !== 'subagent_fork') return

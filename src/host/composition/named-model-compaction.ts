@@ -1,11 +1,11 @@
-import { Context, symbols } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { LlmError, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-compaction'
-import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { isAcpSessionModelSwitch } from '../../contract/model-transition.ts'
 import { acpModelSelection } from '../../contract/model-selection.ts'
+import { inspectWaterfallChain, observeWaterfallDispatch } from '../kernel-seam.ts'
 
 interface AdmittedSwitch {
   readonly agent: Agent
@@ -107,48 +107,30 @@ export function installNamedModelCompaction(
   const admitted = new WeakMap<AbortSignal, AdmittedSwitch>()
   inner.inject(['agents', 'agentPresets'], (ctx) => {
     const subscriptions = new Map<Agent, () => void>()
-    const inspections = new WeakSet<object>()
     const orderOf = (carrier: object, agent: Agent, payload: object) => {
       const engine = ctx.agentPresets.serviceFor(agent, 'compaction')
-      const included = Reflect.get(carrier, Context.filter) as (listener: Context) => boolean
-      const owners: Context[] = []
-      const inspect = {
-        [Context.filter](listener: Context) {
-          if (!included.call(carrier, listener)) return false
-          owners.push(listener)
-          return true
-        },
-      }
-      inspections.add(inspect)
-      const count = ctx.events.dispatch('waterfall', [inspect, 'agent/request', payload]).length
-      const index = owners.findIndex((owner) => owner.fiber === agent.ctx.fiber)
-      const stock = owners[index + 1]?.fiber
+      const chain = inspectWaterfallChain(ctx, carrier, 'agent/request', payload)
+      if (chain === undefined) return { outermost: false, adjacent: false }
+      const { listeners, dispatchedCount } = chain
+      const index = listeners.findIndex((listener) => listener.belongsToScope(agent.ctx))
+      const stock = listeners[index + 1]
       const outermost =
-        count === owners.length && index === 0 && owners.filter((owner) => owner.fiber === agent.ctx.fiber).length === 1
+        dispatchedCount === listeners.length &&
+        index === 0 &&
+        listeners.filter((listener) => listener.belongsToScope(agent.ctx)).length === 1
       const adjacent =
         outermost &&
         engine !== undefined &&
-        stock?.entry?.options.name === '@deepseek-ai/dsh-compaction-basic' &&
-        [...stock.provisions].some(
-          (impl) => impl.name === 'compaction' && impl.value === (Reflect.get(engine, symbols.original) ?? engine),
-        ) &&
-        owners[index + 2]?.fiber === inner.fiber &&
-        owners.filter((owner) => owner.fiber === inner.fiber).length === 1
+        stock?.pluginName === '@deepseek-ai/dsh-compaction-basic' &&
+        stock.providesServiceInstance('compaction', engine) &&
+        listeners[index + 2]?.belongsToScope(inner) === true &&
+        listeners.filter((listener) => listener.belongsToScope(inner)).length === 1
       return { outermost, adjacent }
     }
     // Cordis snapshots the listener chain immediately after this notification, before
     // a once() listener can remove itself and continue through its stored next().
     const originalOrder = new WeakMap<object, { carrier: object; order: ReturnType<typeof orderOf> }>()
-    ctx.on('internal/dispatch', (mode, name, args, carrier) => {
-      if (
-        mode !== 'waterfall' ||
-        name !== 'agent/request' ||
-        !carrier ||
-        typeof carrier !== 'object' ||
-        inspections.has(carrier) ||
-        typeof Reflect.get(carrier, Context.filter) !== 'function'
-      )
-        return
+    observeWaterfallDispatch(ctx, 'agent/request', (args, carrier) => {
       const payload = args[0] as { agent: Agent; signal: AbortSignal; turn: number; step: number } | undefined
       if (!payload || !subscriptions.has(payload.agent)) return
       const frame = steps.get(payload.signal)
