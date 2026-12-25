@@ -1,9 +1,3 @@
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { LlmError } from '@deepseek-ai/dsh-llm'
-import { isAcpAgentManagedModel } from '../../contract/model-selection.ts'
-import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-
 import type { AcpAgentSessionSnapshotView } from '../../contract/remote.ts'
 import { acpModelConfigOption } from '../../contract/model-selection.ts'
 import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
@@ -18,31 +12,14 @@ import {
 } from '../../persistence/sidecar.ts'
 import { AcpPromptNotDispatchedError } from '../../runtime/session/session-runtime.ts'
 import { readManagedModelFeedback, matchedManagedContextUsage } from './managed-model-feedback.ts'
+import {
+  managedModelUnavailable,
+  permitsManagedModelScope,
+  permitsOrdinaryModelScope,
+} from './managed-model-scope.ts'
 import type { AcpProfileRuntime } from './profile-adapter.ts'
 
-/** Current selection, session composition and main-conversation identity must all agree. */
-export function permitsManagedModelScope(ctx: Context, agent: Agent, model: string): boolean {
-  return isAcpAgentManagedModel(model) && permitsOrdinaryModelScope(ctx, agent)
-}
-
-export function permitsOrdinaryModelScope(ctx: Context, agent: Agent): boolean {
-  if (agent.session.header.origin === 'subagent') return false
-  const presets = ctx.get('agentPresets', false)
-  const preset = presets?.presetForSession(agent.session)
-  return (
-    typeof preset === 'string' &&
-    ['standard', 'cordis', 'ptc', 'minimal'].includes(preset) &&
-    presets?.composedPreset(agent.ctx) === preset
-  )
-}
-
-export function managedModelUnavailable(): LlmError {
-  return LlmError.fromFailure({
-    code: 'ACP_MODEL_SWITCH_UNAVAILABLE',
-    message:
-      'Confirm the model in the original Agent session. If this mode has no Agent model control, choose a named model in the model picker.',
-  })
-}
+export { managedModelUnavailable, permitsManagedModelScope, permitsOrdinaryModelScope }
 
 export async function managedModelSnapshot(
   snapshot: AcpAgentSessionSnapshotView,

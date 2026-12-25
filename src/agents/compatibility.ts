@@ -10,12 +10,7 @@ import { devinModelProbeOptions, devinToolDiscoveryInstructions } from './devin.
 import { qwenHasModelSpecificConfiguration } from './qwen.ts'
 
 export { isOpenCodeQuestion } from './opencode.ts'
-
-export function executableOverrideEnvFor(runtime: AcpAgentId | undefined): string | undefined {
-  if (runtime === 'claude') return claudeCompatibility.executableOverrideEnv
-  if (runtime === 'antigravity') return antigravityCompatibility.executableOverrideEnv
-  return undefined
-}
+export { executableOverrideEnvFor } from '../domain/session/executable-override-env.ts'
 
 export function toolDiscoveryInstructions(runtime: string | undefined): string {
   return runtime === 'devin'

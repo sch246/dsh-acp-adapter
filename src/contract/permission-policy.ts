@@ -54,3 +54,6 @@ export interface AcpPreToolPolicyRequest {
 }
 
 export type AcpPreToolPolicyDecision = 'not-applicable' | { readonly decision: 'deny-once'; readonly reason: string }
+
+/** Private absence of an answerer; a public policy returning null is malformed. */
+export const NO_EXTERNAL_POLICY = Symbol('no-external-approval-policy')

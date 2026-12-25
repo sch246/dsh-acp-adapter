@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import type * as acp from '@agentclientprotocol/sdk'
 import {
+  NO_EXTERNAL_POLICY,
   readExternalPolicyDecision,
   type AcpExternalPolicyDecision,
   type AcpExternalPolicyExplanation,
@@ -62,7 +63,7 @@ export interface AcpExternalPermissionPolicyRequest extends Omit<AcpExternalPoli
   readonly agent: unknown
 }
 /** Private absence of an answerer; a public policy returning null is malformed. */
-export const NO_EXTERNAL_POLICY = Symbol('no-external-approval-policy')
+export { NO_EXTERNAL_POLICY }
 export interface AcpNativeApprovalService {
   evaluateExternal?(
     request: AcpExternalPermissionPolicyRequest,

@@ -15,7 +15,7 @@ import { isAcpSessionModelSwitch, requiresAcpModelSwitchExit } from '../../contr
 
 import { isAcpAgentManagedModel } from '../../contract/model-selection.ts'
 import { managedModelResendSource, readCommittedModelRetry } from './managed-model-resend.ts'
-import { permitsManagedModelScope, managedModelUnavailable } from './managed-model.ts'
+import { permitsManagedModelScope, managedModelUnavailable } from './managed-model-scope.ts'
 import { installNamedModelCompaction, type NamedModelSteps } from './named-model-compaction.ts'
 
 export interface AcpBackendGuardOptions {

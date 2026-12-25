@@ -2,10 +2,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import {
-  NO_EXTERNAL_POLICY,
-  type AcpExternalPermissionPolicyRequest,
-  type AcpNativeApprovalService,
+import { NO_EXTERNAL_POLICY } from '../../contract/permission-policy.ts'
+import type {
+  AcpExternalPermissionPolicyRequest,
+  AcpNativeApprovalService,
 } from '../../domain/policy/permissions.ts'
 import type {} from './external-permission-policy.ts'
 

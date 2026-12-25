@@ -7,7 +7,7 @@ import { RemoteError, type Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { unsentModelSwitchRecord, unsentModelSwitchSchema } from '../../domain/session/unsent-model-switch.ts'
 import { acpCanonicalHash16, modeIntentBindingKey, type AcpSidecar } from '../../persistence/sidecar.ts'
 import { managedModelRetryNotice } from './managed-model-resend.ts'
-import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model.ts'
+import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model-scope.ts'
 import { acpModelSelection } from '../../contract/model-selection.ts'
 import { readSessionFacts } from './session-facts.ts'
 

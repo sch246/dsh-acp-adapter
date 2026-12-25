@@ -1,9 +1,10 @@
 import type { ToolCallUpdate } from '@agentclientprotocol/sdk'
+import { ACP_EXECUTABLE_OVERRIDE_ENV } from '../domain/session/executable-override-env.ts'
 import { plainToolRecord, qualifiedMcpTool } from './mcp-tool.ts'
 
 /** Refined Antigravity wrapper's documented executable override. */
 export const antigravityCompatibility = {
-  executableOverrideEnv: 'REFINED_AGY_ACP_BIN',
+  executableOverrideEnv: ACP_EXECUTABLE_OVERRIDE_ENV.antigravity,
   probeModelConfigOptions: true,
 } as const
 

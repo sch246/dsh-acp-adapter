@@ -19,7 +19,7 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import { firstTurnOptionsRecord } from '../../domain/session/first-turn-options.ts'
 import { unsentModelSwitchRecord } from '../../domain/session/unsent-model-switch.ts'
 import { readCommittedModelRetry } from './managed-model-resend.ts'
-import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model.ts'
+import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model-scope.ts'
 import { acpModelSelection } from '../../contract/model-selection.ts'
 import { transferLocation } from '../handoff/destination.ts'
 

@@ -24,7 +24,7 @@
 
 import { createHash } from 'node:crypto'
 import { effectiveRuntimeOf, type AcpStubAgentConfig } from './agent-config.ts'
-import { executableOverrideEnvFor } from '../../agents/compatibility.ts'
+import { executableOverrideEnvFor } from './executable-override-env.ts'
 import { ACP_NATIVE_XDG_ENV_KEYS } from '../policy/sandbox.ts'
 import { acpCanonicalHash16, type AcpLaunchFingerprint } from '../../persistence/sidecar.ts'
 
