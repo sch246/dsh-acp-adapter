@@ -104,6 +104,8 @@ import type {
   AcpAgentSessionOptionWrite,
   AcpOwnedRoutesView,
   AcpProjectedSubagentsView,
+  AcpSwarmFrame,
+  AcpSwarmView,
   AcpVendorSubagentAddress,
 } from '../contract/remote.ts'
 
@@ -413,6 +415,19 @@ export interface AcpRemoteServiceDeps {
     readonly canRead: (sessionId: string) => boolean | Promise<boolean>
     readonly subscribe: (sessionId: string, changed: () => void) => () => void
   }
+  /** Host-owned Antigravity native `/swarm` snapshot and live change feed. */
+  swarm?: {
+    readonly canRead: (sessionId: string) => boolean | Promise<boolean>
+    readonly snapshot: (
+      sessionId: string,
+      canReadSession: (id: string) => boolean,
+    ) => Promise<AcpSwarmView | null>
+    readonly subscribe: (
+      sessionId: string,
+      canReadSession: (id: string) => boolean,
+      changed: () => void,
+    ) => Promise<() => void> | (() => void)
+  }
   /** Host-projected, bounded sidecar rows. Raw persistence payloads stay host-side. */
   auditTimeline?: {
     readonly list: (
@@ -564,6 +579,7 @@ interface ResolvedDeps {
   readonly recoveryAdapter: NonNullable<AcpRemoteServiceDeps['recoveryAdapter']> | null
   readonly agentSessionControl: NonNullable<AcpRemoteServiceDeps['agentSessionControl']> | null
   readonly agentSessionChanges: NonNullable<AcpRemoteServiceDeps['agentSessionChanges']> | null
+  readonly swarm: NonNullable<AcpRemoteServiceDeps['swarm']> | null
   readonly auditTimeline: NonNullable<AcpRemoteServiceDeps['auditTimeline']> | null
   readonly activityTimeline: NonNullable<AcpRemoteServiceDeps['activityTimeline']> | null
   readonly ownedSessionReadGate: NonNullable<AcpRemoteServiceDeps['ownedSessionReadGate']> | null
@@ -641,6 +657,7 @@ export class AcpRemoteService extends TypertRemoteService {
       recoveryAdapter: deps.recoveryAdapter ?? null,
       agentSessionControl: deps.agentSessionControl ?? null,
       agentSessionChanges: deps.agentSessionChanges ?? null,
+      swarm: deps.swarm ?? null,
       auditTimeline: deps.auditTimeline ?? null,
       activityTimeline: deps.activityTimeline ?? null,
       ownedSessionReadGate: deps.ownedSessionReadGate ?? deps.activityAccess ?? null,
@@ -1715,6 +1732,61 @@ export class AcpRemoteService extends TypertRemoteService {
       childSessionId: rec.dshChildSessionId,
       mode: rec.mode === 'continuable' ? 'continuable' : 'one-shot',
       label: rec.label,
+    }
+  }
+
+  /** Read the Antigravity native `/swarm` projection for a session (or any descendant swarm worker). */
+  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
+  async swarmSnapshot(sessionId: string): Promise<AcpSwarmView | null> {
+    validateActivitySessionId(sessionId)
+    if (!this.callerCanReadSession(sessionId))
+      throw acpRemoteFailure('user-rejected', 'ACP swarm access is not authorized for this DSH session')
+    const swarm = this.resolved.swarm
+    if (swarm === null) return null
+    if (!(await swarm.canRead(sessionId)))
+      throw acpRemoteFailure('user-rejected', 'ACP swarm access is not authorized for this DSH session')
+    return await swarm.snapshot(sessionId, (id) => this.callerCanReadSession(id))
+  }
+
+  /** Subscribe before reading Antigravity native `/swarm` state; emits `opened` then `changed` on real diffs. */
+  @Remote({ mode: 'stream', resources: { session: (sessionId) => SessionId(sessionId) } })
+  async *swarmFollow(sessionId: string, signal: AbortSignal): AsyncIterable<AcpSwarmFrame> {
+    validateActivitySessionId(sessionId)
+    const swarm = this.resolved.swarm
+    if (swarm === null || !this.callerCanReadSession(sessionId) || !(await swarm.canRead(sessionId))) {
+      throw acpRemoteFailure('user-rejected', 'ACP swarm access is not authorized for this DSH session')
+    }
+    let dirty = true
+    let wake: (() => void) | undefined
+    const notify = (): void => {
+      dirty = true
+      wake?.()
+    }
+    const canReadSession = (id: string): boolean => this.callerCanReadSession(id)
+    const unsubscribe = await swarm.subscribe(sessionId, canReadSession, notify)
+    signal.addEventListener('abort', notify, { once: true })
+    let previous: string | undefined
+    try {
+      while (!signal.aborted) {
+        if (!dirty)
+          await new Promise<void>((resolve) => {
+            wake = resolve
+          })
+        wake = undefined
+        if (signal.aborted) break
+        dirty = false
+        if (!this.callerCanReadSession(sessionId) || !(await swarm.canRead(sessionId)))
+          throw acpRemoteFailure('user-rejected', 'ACP swarm access is not authorized for this DSH session')
+        const snapshot = await swarm.snapshot(sessionId, canReadSession)
+        if (signal.aborted) break
+        const key = JSON.stringify(snapshot)
+        if (key === previous) continue
+        yield { type: previous === undefined ? 'opened' : 'changed', snapshot }
+        previous = key
+      }
+    } finally {
+      unsubscribe()
+      signal.removeEventListener('abort', notify)
     }
   }
 

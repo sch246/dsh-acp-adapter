@@ -104,8 +104,16 @@ export function getServiceProviderMeta(scope: Context, serviceName: string): Ser
  * Target public kernel API: `scope.getServiceGeneration(serviceName)`.
  */
 export function unwrapServiceIdentity<T>(service: T): unknown {
-  if (service === null || (typeof service !== 'object' && typeof service !== 'function')) return service
-  return Reflect.get(service, symbols.original) ?? service
+  let current: unknown = service
+  const seen = new WeakSet<object>()
+  while (current !== null && (typeof current === 'object' || typeof current === 'function')) {
+    if (seen.has(current)) break
+    seen.add(current)
+    const next: unknown = Reflect.get(current, symbols.original)
+    if (next === undefined || next === current) break
+    current = next
+  }
+  return current
 }
 
 /**

@@ -64,6 +64,7 @@ export type ActivityNodeProps = {
   readonly t: (key: AcpLocaleKey, params?: Record<string, string | number>) => string
   readonly journalHub: AcpActivityJournalHub
   readonly onOpenProjectedChild?: (parentSessionId: string, childSessionId: string) => void
+  readonly onOpenSwarmBoard?: (sessionId: string) => void
   readonly jsonStringWrapping?: AcpJsonStringWrapping
   readonly renderTool?: (row: AcpActivityView) => ReactNode
 } & Pick<ChatNodeViewProps, 'openFile' | 'useDisclosure'>
@@ -857,12 +858,24 @@ export function activityRowElement({
   )
 }
 
+function isSwarmToolRow(row: AcpActivityView): boolean {
+  if (row.kind !== 'tool') return false
+  const detail = detailValue(row)
+  if (record(detail)) {
+    const toolName = typeof detail.toolName === 'string' ? detail.toolName.trim().toLowerCase() : ''
+    if (toolName === 'swarm' || toolName.endsWith(':swarm') || toolName.endsWith('/swarm')) return true
+  }
+  const title = row.presentation.trim().toLowerCase()
+  return title === 'swarm' || title.startsWith('swarm ') || title.startsWith('swarm(') || title.startsWith('swarm:')
+}
+
 export function ActivityRow(props: {
   readonly row: ActivityPresentationRow
   readonly journalHub?: AcpActivityJournalHub
   readonly t: ActivityNodeProps['t']
   readonly openFile: ActivityNodeProps['openFile']
   readonly onOpenProjectedChild?: (parentSessionId: string, childSessionId: string) => void
+  readonly onOpenSwarmBoard?: (sessionId: string) => void
   readonly jsonStringWrapping?: AcpJsonStringWrapping
   readonly renderTool?: (row: AcpActivityView) => ReactNode
   readonly useDisclosure: ChatNodeViewProps['useDisclosure']
@@ -991,6 +1004,18 @@ export function ActivityRow(props: {
             { variant: 'outline', size: 'sm', className: css.openRecord, onClick: openChild },
             props.t('subagent.openRecord'),
           ),
+      props.onOpenSwarmBoard !== undefined && isSwarmToolRow(full)
+        ? h(
+            Button,
+            {
+              variant: 'ghost',
+              size: 'sm',
+              className: css.openRecord,
+              onClick: () => props.onOpenSwarmBoard?.(full.ownerDshSessionId),
+            },
+            props.t('swarmOpenBoard'),
+          )
+        : null,
       full.display?.unavailable === undefined
         ? null
         : h(
@@ -1089,6 +1114,7 @@ function AcpActivityContent({
   t,
   openFile,
   onOpenProjectedChild,
+  onOpenSwarmBoard,
   jsonStringWrapping,
   renderTool,
   useDisclosure,
@@ -1134,6 +1160,7 @@ function AcpActivityContent({
         ...(renderTool === undefined ? {} : { renderTool }),
         ...(jsonStringWrapping === undefined ? {} : { jsonStringWrapping }),
         ...(onOpenProjectedChild === undefined ? {} : { onOpenProjectedChild }),
+        ...(onOpenSwarmBoard === undefined ? {} : { onOpenSwarmBoard }),
       }),
     ),
     feedback === 'reconnecting' || feedback === 'initial-read-retrying'

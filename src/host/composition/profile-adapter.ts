@@ -2072,7 +2072,23 @@ export class AcpProfileAdapter extends LlmAdapter {
           if (chunk.type === 'finish') {
             // Cancellation is expected when replacing an idle/changed route.
             // Provider failures and limits must never become a successful retry.
-            if (chunk.reason.kind === 'stop' || chunk.reason.kind === 'aborted') continue
+            // A pre-fix generation could leave a malformed terminal chunk without
+            // `reason`. Do not let that legacy handoff crash the whole user turn.
+            const reason = (chunk as { readonly reason?: { readonly kind?: string } }).reason
+            if (reason === undefined) {
+              yield {
+                ...chunk,
+                reason: {
+                  kind: 'error',
+                  failure: {
+                    code: 'ACP_HANDOFF_INVALID_FINISH',
+                    message: 'ACP handoff returned an invalid terminal chunk; retrying from the active generation',
+                  },
+                },
+              }
+              return
+            }
+            if (reason.kind === 'stop' || reason.kind === 'aborted') continue
             yield chunk
             return
           }
@@ -3747,6 +3763,27 @@ export class AcpProfileAdapter extends LlmAdapter {
                   startedAt: observedAt,
                 })
               }
+            }
+            if (
+              profileKind === 'antigravity' &&
+              toolCall !== undefined &&
+              typeof runtime.acpSessionId === 'string' &&
+              (toolCall.name === 'swarm' ||
+                toolCall.name === 'post_message' ||
+                toolCall.name === 'swarm_wait' ||
+                (update as { readonly name?: unknown }).name === 'swarm' ||
+                (update as { readonly name?: unknown }).name === 'post_message' ||
+                (update as { readonly name?: unknown }).name === 'swarm_wait')
+            ) {
+              self.antigravitySubagents?.pokeSwarm({
+                dshSessionId: sessionKey,
+                acpSessionId: runtime.acpSessionId,
+                bindingGeneration: 1,
+                ...(session?.header?.cwd === undefined ? {} : { parentCwd: session.header.cwd }),
+                ...(session?.header?.delegationDepth === undefined
+                  ? {}
+                  : { parentDelegationDepth: session.header.delegationDepth }),
+              })
             }
           })
           if (update.sessionUpdate === 'agent_message_chunk') {

@@ -15,6 +15,7 @@ import { ensureHostContinuity } from './host-continuity.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { AdapterRegistrationHandle } from '@deepseek-ai/dsh-llm'
 import type { AcpProbeOptions } from '../../protocol/v1/types.ts'
+import { effectiveRuntimeOf } from '../../contract/agent-config.ts'
 import { acpAgentIdFromRoute, acpRouteId, retiredAgentReason } from '../../domain/session/agent-config.ts'
 import type { AcpAgentConfig, AcpResolvedAgent } from '../../domain/session/agent-config.ts'
 import { createTeamManagement } from '../teams/management.ts'
@@ -840,6 +841,121 @@ export async function installInstalledProfileRegistry(
           return () => {
             subscribers.delete(changed)
             if (subscribers.size === 0) controlSubscribers.delete(sessionId)
+          }
+        },
+      },
+      swarm: {
+        canRead: async (sessionId) =>
+          sessionStore?.get(sessionId) !== undefined ||
+          sidecar.hasLiveSubagentChild(sessionId) ||
+          (await ownedSessionReadGate(sessionId)),
+        snapshot: async (sessionId, canReadSession) => {
+          let rootDshSessionId = sessionId
+          const visited = new Set<string>([sessionId])
+          for (let depth = 0; depth < 16; depth++) {
+            const child = sidecar.getLiveSubagentChildByDshSessionId(rootDshSessionId)
+            if (!child) break
+            const parentId = child.parentDshSessionId
+            if (!parentId || visited.has(parentId)) break
+            if (!canReadSession(parentId)) return null
+            visited.add(parentId)
+            rootDshSessionId = parentId
+          }
+          if (
+            rootDshSessionId !== sessionId &&
+            sessionStore?.get(rootDshSessionId) === undefined &&
+            !(await ownedSessionReadGate(rootDshSessionId))
+          ) {
+            return null
+          }
+          const lookup = await sidecar.readLatestBinding(rootDshSessionId as never).catch(() => undefined)
+          if (lookup?.status !== 'ok') return null
+          const profileId = acpAgentIdFromRoute(lookup.binding.provider)
+          if (profileId === undefined) return null
+          const profileConfig = activeAgents[profileId] ?? agents[profileId]
+          if (effectiveRuntimeOf(profileId, profileConfig) !== 'antigravity') return null
+          const adapter = profileAdapters.get(profileId)
+          if (adapter === undefined) return null
+          const rootSession = sessionStore?.get(rootDshSessionId)
+          const view = await adapter.antigravitySubagents.getSwarmSnapshot({
+            dshSessionId: rootDshSessionId,
+            acpSessionId: lookup.binding.agentSessionId,
+            bindingGeneration: lookup.binding.generation ?? 1,
+            cwd: lookup.binding.canonicalCwd ?? rootSession?.header?.cwd,
+            delegationDepth: rootSession?.header?.delegationDepth ?? 0,
+          })
+          if (view === null) return null
+          return {
+            ...view,
+            members: view.members.map((member) => {
+              const allowedSelf = member.dshSessionId !== null && canReadSession(member.dshSessionId)
+              const allowedParent = member.parentDshSessionId !== null && canReadSession(member.parentDshSessionId)
+              return {
+                ...member,
+                dshSessionId: allowedSelf ? member.dshSessionId : null,
+                parentDshSessionId: allowedSelf && allowedParent ? member.parentDshSessionId : null,
+              }
+            }),
+          }
+        },
+        subscribe: async (sessionId, canReadSession, changed) => {
+          let rootDshSessionId = sessionId
+          const visited = new Set<string>([sessionId])
+          for (let depth = 0; depth < 16; depth++) {
+            const child = sidecar.getLiveSubagentChildByDshSessionId(rootDshSessionId)
+            if (!child) break
+            const parentId = child.parentDshSessionId
+            if (!parentId || visited.has(parentId)) break
+            if (!canReadSession(parentId)) return () => {}
+            visited.add(parentId)
+            rootDshSessionId = parentId
+          }
+          const unsubs: Array<() => void> = []
+          const addControlSub = (id: string): void => {
+            const subscribers = controlSubscribers.get(id) ?? new Set<() => void>()
+            controlSubscribers.set(id, subscribers)
+            subscribers.add(changed)
+            unsubs.push(() => {
+              subscribers.delete(changed)
+              if (subscribers.size === 0) controlSubscribers.delete(id)
+            })
+          }
+          addControlSub(sessionId)
+          if (rootDshSessionId !== sessionId) addControlSub(rootDshSessionId)
+          for (const [profileId, adapter] of profileAdapters.entries()) {
+            const profileConfig = activeAgents[profileId] ?? agents[profileId]
+            if (effectiveRuntimeOf(profileId, profileConfig) !== 'antigravity') continue
+            unsubs.push(adapter.antigravitySubagents.subscribeSwarm(rootDshSessionId, changed))
+          }
+          const lookup = await sidecar.readLatestBinding(rootDshSessionId as never).catch(() => undefined)
+          if (lookup?.status === 'ok') {
+            const profileId = acpAgentIdFromRoute(lookup.binding.provider)
+            if (profileId !== undefined) {
+              const profileConfig = activeAgents[profileId] ?? agents[profileId]
+              if (effectiveRuntimeOf(profileId, profileConfig) === 'antigravity') {
+                const adapter = profileAdapters.get(profileId)
+                const rootSession = sessionStore?.get(rootDshSessionId)
+                adapter?.antigravitySubagents.primeParent(lookup.binding.agentSessionId, {
+                  dshSessionId: rootDshSessionId,
+                  bindingGeneration: lookup.binding.generation ?? 1,
+                  ...(lookup.binding.canonicalCwd ?? rootSession?.header?.cwd
+                    ? { parentCwd: lookup.binding.canonicalCwd ?? rootSession?.header?.cwd }
+                    : {}),
+                  ...(rootSession?.header?.delegationDepth === undefined
+                    ? {}
+                    : { parentDelegationDepth: rootSession.header.delegationDepth }),
+                })
+              }
+            }
+          }
+          return () => {
+            for (const unsub of unsubs) {
+              try {
+                unsub()
+              } catch {
+                /* best effort */
+              }
+            }
           }
         },
       },

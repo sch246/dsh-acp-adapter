@@ -16,6 +16,13 @@
 export type AcpAccountProvider = 'codex' | 'devin' | 'antigravity'
 export type { AcpCreatedAgentSession } from './created-agent-session.ts'
 export type { AcpHandoffCommand, AcpHandoffTarget, AcpHandoffView } from './handoff.ts'
+export type {
+  AcpSwarmBoardMessageView,
+  AcpSwarmFrame,
+  AcpSwarmMemberState,
+  AcpSwarmMemberView,
+  AcpSwarmView,
+} from './swarm.ts'
 
 export interface AcpAccountWindow {
   readonly key: string

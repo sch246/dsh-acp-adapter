@@ -10,6 +10,7 @@
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { AcpSwarmView } from '../../contract/swarm.ts'
 import type { ExternalDelegationObservation } from '../../domain/subagent/external-delegation.ts'
 import type { AcpSidecar } from '../../persistence/sidecar.ts'
 import {
@@ -22,6 +23,16 @@ import {
   type AntigravityLiveSubagentWriter,
   type NormalizedAgyStep,
 } from './antigravity-live-writer.ts'
+import {
+  buildAcpSwarmView,
+  extractBoardWakeTargets,
+  readSwarmDiskState,
+  resolveAgySwarmDir,
+  sortWorkersTopologically,
+  statSwarmFiles,
+  type ParsedSwarmDiskState,
+  type RawSwarmMember,
+} from './antigravity-swarm.ts'
 
 export { resolveAgyBrainRoot, resolveAgyFullTranscriptPath, resolveAgyTranscriptPath }
 
@@ -52,6 +63,16 @@ export interface ParentTerminationSignal {
   readonly message: string
 }
 
+interface ParentSwarmState {
+  readonly swarmDir: string
+  lastStamp: string | null
+  parsed: ParsedSwarmDiskState | null
+  lastLatestSeq: number
+  hotUntil: number
+  lastEmittedViewKey: string | null
+  readonly killedVendorIds: Set<string>
+}
+
 interface ParentWatchState {
   readonly acpSessionId: string
   dshSessionId?: string | undefined
@@ -61,6 +82,7 @@ interface ParentWatchState {
   readonly tailer: SafeJsonlTailer
   readonly knownChildIds: Set<string>
   readonly seenTerminationKeys: Set<string>
+  readonly swarm: ParentSwarmState
 }
 
 interface PendingSpawnInfo {
@@ -78,7 +100,9 @@ interface PendingSpawnInfo {
 
 interface WatchedChildEntry {
   readonly vendorChildId: string
-  readonly parentDshSessionId?: string | undefined
+  parentDshSessionId?: string | undefined
+  rootDshSessionId?: string | undefined
+  swarmAcpSessionId?: string | undefined
   tailer: SafeJsonlTailer
   hotUntil: number
   lastTurnOpen: boolean
@@ -483,6 +507,8 @@ export class AntigravitySubagentTracker {
   private readonly children = new Map<string, WatchedChildEntry>()
   private readonly seenWakeToolCalls = new Set<string>()
   private readonly bootstrappedParents = new Set<string>()
+  private readonly swarmSubscribers = new Map<string, Set<() => void>>()
+  private readonly swarmSyncInFlight = new Map<string, Promise<boolean>>()
 
   private fastTimer: ReturnType<typeof setInterval> | undefined
   private idleTimer: ReturnType<typeof setInterval> | undefined
@@ -569,92 +595,111 @@ export class AntigravitySubagentTracker {
     if (!w) return
     const parentTranscript = resolveAgyTranscriptPath(info.acpSessionId, this.brainRoot)
     const parentFull = resolveAgyFullTranscriptPath(info.acpSessionId, this.brainRoot)
-    if (!parentTranscript || !existsSync(parentTranscript)) return
+    const hasParentTranscript = Boolean(parentTranscript && existsSync(parentTranscript))
+    const swarmDir = resolveAgySwarmDir(info.acpSessionId, this.brainRoot)
+    const hasSwarm = swarmDir !== undefined && statSwarmFiles(swarmDir) !== null
+    if (!hasParentTranscript && !hasSwarm) return
 
-    const legacyIdByVendor = new Map<string, string>()
-    try {
-      const acts = (await this.sidecar?.activitySnapshot?.(SessionId(info.dshSessionId), 200)) ?? []
-      for (const act of acts) {
-        if (!act.rawDetail) continue
-        try {
-          const parsed = JSON.parse(act.rawDetail) as {
-            projectedChildSessionId?: unknown
-            childConversationId?: unknown
-          }
-          if (typeof parsed.projectedChildSessionId === 'string' && parsed.projectedChildSessionId.length > 0) {
-            if (typeof parsed.childConversationId === 'string' && UUID_RE.test(parsed.childConversationId)) {
-              legacyIdByVendor.set(parsed.childConversationId.toLowerCase(), parsed.projectedChildSessionId)
-            } else if (typeof act.activityId === 'string') {
-              const m = act.activityId.match(/:delegated-record:([0-9a-f-]{36})$/i)
-              if (m) legacyIdByVendor.set(m[1]!.toLowerCase(), parsed.projectedChildSessionId)
+    if (hasParentTranscript && parentTranscript) {
+      const legacyIdByVendor = new Map<string, string>()
+      try {
+        const acts = (await this.sidecar?.activitySnapshot?.(SessionId(info.dshSessionId), 200)) ?? []
+        for (const act of acts) {
+          if (!act.rawDetail) continue
+          try {
+            const parsed = JSON.parse(act.rawDetail) as {
+              projectedChildSessionId?: unknown
+              childConversationId?: unknown
             }
+            if (typeof parsed.projectedChildSessionId === 'string' && parsed.projectedChildSessionId.length > 0) {
+              if (typeof parsed.childConversationId === 'string' && UUID_RE.test(parsed.childConversationId)) {
+                legacyIdByVendor.set(parsed.childConversationId.toLowerCase(), parsed.projectedChildSessionId)
+              } else if (typeof act.activityId === 'string') {
+                const m = act.activityId.match(/:delegated-record:([0-9a-f-]{36})$/i)
+                if (m) legacyIdByVendor.set(m[1]!.toLowerCase(), parsed.projectedChildSessionId)
+              }
+            }
+          } catch {
+            /* ignore non-JSON detail */
           }
-        } catch {
-          /* ignore non-JSON detail */
+        }
+      } catch (error) {
+        this.warn(
+          `dsh-acp: failed to read activity snapshot for legacy agy child adoption (${info.dshSessionId}): ${errorMessage(error)}`,
+        )
+      }
+
+      const tailer = new SafeJsonlTailer(parentTranscript, parentFull, (msg) => this.warn(msg))
+      const { records } = tailer.poll()
+      const spawns = extractParentSpawnRecords(records)
+      for (const sp of spawns) {
+        const vendorId = sp.conversationId.toLowerCase()
+        const childPath = resolveAgyTranscriptPath(vendorId, this.brainRoot)
+        if (!childPath || !existsSync(childPath)) continue
+        const childTailer = new SafeJsonlTailer(
+          childPath,
+          resolveAgyFullTranscriptPath(vendorId, this.brainRoot),
+          (msg) => this.warn(msg),
+        )
+        const initialSteps = normalizeAgyTranscriptSteps(childTailer.poll().records)
+        await w
+          .registerChild({
+            vendorChildId: vendorId,
+            existingDshChildSessionId: legacyIdByVendor.get(vendorId),
+            parentDshSessionId: info.dshSessionId,
+            rootAcpSessionId: info.acpSessionId,
+            profileId: this.profileId,
+            profileKind: 'antigravity',
+            bindingGeneration: info.bindingGeneration ?? 1,
+            label: sp.role || sp.typeName || 'Subagent',
+            cwd: info.cwd,
+            delegationDepth: (info.parentDelegationDepth ?? 0) + 1,
+            transcriptPath: childPath,
+            createdAt: sp.createdAt,
+            initialSteps,
+          })
+          .catch((err) => {
+            this.warn(
+              `dsh-acp: failed to adopt historical agy child ${vendorId}: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          })
+        const entry = this.ensureChildTracked(vendorId, info.dshSessionId, false)
+        entry.tailer = childTailer
+        const res = await w
+          .syncSteps(vendorId, initialSteps, {
+            forceRunning: false,
+            isBootstrap: true,
+            fileMtimeMs: childTailer.lastMtimeMs,
+          })
+          .catch((error: unknown) => {
+            this.warn(`dsh-acp: failed to sync historical agy child ${vendorId}: ${errorMessage(error)}`)
+            return undefined
+          })
+        if (res) {
+          entry.lastTurnOpen = res.turnOpen === true
         }
       }
-    } catch (error) {
-      this.warn(
-        `dsh-acp: failed to read activity snapshot for legacy agy child adoption (${info.dshSessionId}): ${errorMessage(error)}`,
-      )
+      const termSignals = extractParentTerminationSignals(records)
+      const parentState = this.parents.get(info.acpSessionId)
+      for (const sig of termSignals) {
+        parentState?.seenTerminationKeys?.add(sig.key)
+      }
+      await this.applyTerminationSignals(info.dshSessionId, termSignals, true)
     }
 
-    const tailer = new SafeJsonlTailer(parentTranscript, parentFull, (msg) => this.warn(msg))
-    const { records } = tailer.poll()
-    const spawns = extractParentSpawnRecords(records)
-    for (const sp of spawns) {
-      const vendorId = sp.conversationId.toLowerCase()
-      const childPath = resolveAgyTranscriptPath(vendorId, this.brainRoot)
-      if (!childPath || !existsSync(childPath)) continue
-      const childTailer = new SafeJsonlTailer(
-        childPath,
-        resolveAgyFullTranscriptPath(vendorId, this.brainRoot),
-        (msg) => this.warn(msg),
-      )
-      const initialSteps = normalizeAgyTranscriptSteps(childTailer.poll().records)
-      await w
-        .registerChild({
-          vendorChildId: vendorId,
-          existingDshChildSessionId: legacyIdByVendor.get(vendorId),
-          parentDshSessionId: info.dshSessionId,
-          rootAcpSessionId: info.acpSessionId,
-          profileId: this.profileId,
-          profileKind: 'antigravity',
-          bindingGeneration: info.bindingGeneration ?? 1,
-          label: sp.role || sp.typeName || 'Subagent',
-          cwd: info.cwd,
-          delegationDepth: (info.parentDelegationDepth ?? 0) + 1,
-          transcriptPath: childPath,
-          createdAt: sp.createdAt,
-          initialSteps,
+    if (hasSwarm) {
+      const parentState = this.ensureParentState(info.acpSessionId, {
+        dshSessionId: info.dshSessionId,
+        bindingGeneration: info.bindingGeneration ?? 1,
+        parentCwd: info.cwd,
+        parentDelegationDepth: info.parentDelegationDepth ?? 0,
+      })
+      if (parentState) {
+        await this.syncSwarmForParent(parentState, { isBootstrap: true }).catch((error: unknown) => {
+          this.warn(`dsh-acp: failed to adopt historical agy swarm ${info.acpSessionId}: ${errorMessage(error)}`)
         })
-        .catch((err) => {
-          this.warn(
-            `dsh-acp: failed to adopt historical agy child ${vendorId}: ${err instanceof Error ? err.message : String(err)}`,
-          )
-        })
-      const entry = this.ensureChildTracked(vendorId, info.dshSessionId, false)
-      entry.tailer = childTailer
-      const res = await w
-        .syncSteps(vendorId, initialSteps, {
-          forceRunning: false,
-          isBootstrap: true,
-          fileMtimeMs: childTailer.lastMtimeMs,
-        })
-        .catch((error: unknown) => {
-          this.warn(`dsh-acp: failed to sync historical agy child ${vendorId}: ${errorMessage(error)}`)
-          return undefined
-        })
-      if (res) {
-        entry.lastTurnOpen = res.turnOpen === true
       }
     }
-    const termSignals = extractParentTerminationSignals(records)
-    const parentState = this.parents.get(info.acpSessionId)
-    for (const sig of termSignals) {
-      parentState?.seenTerminationKeys?.add(sig.key)
-    }
-    await this.applyTerminationSignals(info.dshSessionId, termSignals, true)
   }
 
   private async applyTerminationSignals(
@@ -692,21 +737,22 @@ export class AntigravitySubagentTracker {
     }
   }
 
-  primeParent(
+  private ensureParentState(
     acpSessionId: string,
     meta: {
-      readonly dshSessionId?: string
-      readonly bindingGeneration?: number
-      readonly parentCwd?: string
-      readonly parentDelegationDepth?: number
+      readonly dshSessionId?: string | undefined
+      readonly bindingGeneration?: number | undefined
+      readonly parentCwd?: string | undefined
+      readonly parentDelegationDepth?: number | undefined
     } = {},
-  ): void {
-    if (this.disposed || typeof acpSessionId !== 'string' || !UUID_RE.test(acpSessionId)) return
+  ): ParentWatchState | undefined {
+    if (this.disposed || typeof acpSessionId !== 'string' || !UUID_RE.test(acpSessionId)) return undefined
     let state = this.parents.get(acpSessionId)
     if (!state) {
       const transcriptPath = resolveAgyTranscriptPath(acpSessionId, this.brainRoot)
       const fullPath = resolveAgyFullTranscriptPath(acpSessionId, this.brainRoot)
-      if (!transcriptPath) return
+      const swarmDir = resolveAgySwarmDir(acpSessionId, this.brainRoot)
+      if (!transcriptPath || !swarmDir) return undefined
       state = {
         acpSessionId,
         dshSessionId: meta.dshSessionId,
@@ -716,20 +762,20 @@ export class AntigravitySubagentTracker {
         tailer: new SafeJsonlTailer(transcriptPath, fullPath, (msg) => this.warn(msg)),
         knownChildIds: new Set(),
         seenTerminationKeys: new Set(),
+        swarm: {
+          swarmDir,
+          lastStamp: null,
+          parsed: null,
+          lastLatestSeq: 0,
+          hotUntil: 0,
+          lastEmittedViewKey: null,
+          killedVendorIds: new Set(),
+        },
       }
       this.parents.set(acpSessionId, state)
       const initialPoll = state.tailer.poll()
       for (const sig of extractParentTerminationSignals(initialPoll.records)) {
         state.seenTerminationKeys.add(sig.key)
-      }
-      if (meta.dshSessionId) {
-        void this.adoptHistoricalChildrenForParent({
-          dshSessionId: meta.dshSessionId,
-          acpSessionId,
-          bindingGeneration: meta.bindingGeneration ?? 1,
-          cwd: meta.parentCwd,
-          parentDelegationDepth: meta.parentDelegationDepth ?? 0,
-        })
       }
     } else {
       if (meta.dshSessionId) state.dshSessionId = meta.dshSessionId
@@ -737,8 +783,398 @@ export class AntigravitySubagentTracker {
       if (typeof meta.bindingGeneration === 'number') state.bindingGeneration = meta.bindingGeneration
       if (typeof meta.parentDelegationDepth === 'number') state.delegationDepth = meta.parentDelegationDepth
     }
+    return state
+  }
+
+  primeParent(
+    acpSessionId: string,
+    meta: {
+      readonly dshSessionId?: string | undefined
+      readonly bindingGeneration?: number | undefined
+      readonly parentCwd?: string | undefined
+      readonly parentDelegationDepth?: number | undefined
+    } = {},
+  ): void {
+    const existed = this.parents.has(acpSessionId)
+    const state = this.ensureParentState(acpSessionId, meta)
+    if (!state) return
+    if (!existed && meta.dshSessionId) {
+      void this.adoptHistoricalChildrenForParent({
+        dshSessionId: meta.dshSessionId,
+        acpSessionId,
+        bindingGeneration: meta.bindingGeneration ?? 1,
+        cwd: meta.parentCwd,
+        parentDelegationDepth: meta.parentDelegationDepth ?? 0,
+      })
+    }
     state.tailer.poll()
     this.ensureTimers()
+    if (statSwarmFiles(state.swarm.swarmDir) !== null) {
+      void this.syncSwarmForParent(state).catch((error: unknown) => {
+        this.warn(`dsh-acp: failed to sync agy swarm on prime (${acpSessionId}): ${errorMessage(error)}`)
+      })
+    }
+  }
+
+  /** Immediately refresh swarm state for a parent when AGY invokes `swarm` / board tools. */
+  pokeSwarm(info: {
+    readonly dshSessionId: string
+    readonly acpSessionId: string
+    readonly bindingGeneration?: number
+    readonly parentCwd?: string
+    readonly parentDelegationDepth?: number
+  }): void {
+    if (this.disposed || typeof info.acpSessionId !== 'string' || !UUID_RE.test(info.acpSessionId)) return
+    this.primeParent(info.acpSessionId, info)
+    const state = this.parents.get(info.acpSessionId)
+    if (!state) return
+    state.swarm.hotUntil = Math.max(state.swarm.hotUntil, Date.now() + WAKE_HOT_MS)
+    this.ensureTimers()
+    void this.syncSwarmForParent(state).catch((error: unknown) => {
+      this.warn(`dsh-acp: failed to sync agy swarm after poke (${info.acpSessionId}): ${errorMessage(error)}`)
+    })
+  }
+
+  subscribeSwarm(rootDshSessionId: string, listener: () => void): () => void {
+    let bucket = this.swarmSubscribers.get(rootDshSessionId)
+    if (bucket === undefined) {
+      bucket = new Set()
+      this.swarmSubscribers.set(rootDshSessionId, bucket)
+    }
+    bucket.add(listener)
+    this.ensureTimers()
+    return () => {
+      bucket?.delete(listener)
+      if (bucket !== undefined && bucket.size === 0) {
+        this.swarmSubscribers.delete(rootDshSessionId)
+      }
+    }
+  }
+
+  private notifySwarmChanged(rootDshSessionId: string | undefined, parent?: ParentWatchState): void {
+    if (!rootDshSessionId) return
+    if (parent !== undefined) {
+      const currentView = this.buildSwarmViewForParent(parent)
+      const key = JSON.stringify(currentView)
+      if (key === parent.swarm.lastEmittedViewKey) return
+      parent.swarm.lastEmittedViewKey = key
+    }
+    const listeners = this.swarmSubscribers.get(rootDshSessionId)
+    if (!listeners || listeners.size === 0) return
+    for (const notify of [...listeners]) {
+      try {
+        notify()
+      } catch {
+        /* subscriber errors never disrupt polling */
+      }
+    }
+  }
+
+  private buildSwarmViewForParent(parent: ParentWatchState): AcpSwarmView | null {
+    const parsed = parent.swarm.parsed
+    if (parsed === null) return null
+    const rootDshSessionId = parent.dshSessionId ?? null
+    const workerByName = new Map<string, RawSwarmMember>()
+    for (const m of parsed.members) {
+      if (m.role === 'worker') workerByName.set(m.name, m)
+    }
+    const now = Date.now()
+    return buildAcpSwarmView(parsed, (member) => {
+      if (member.role === 'coordinator') {
+        return {
+          dshSessionId: rootDshSessionId,
+          parentDshSessionId: null,
+          liveWorking: false,
+        }
+      }
+      const vendorId = member.conversationId
+      const childRec = this.sidecar?.getLiveSubagentChildByVendorId?.(vendorId)
+      const watched = this.children.get(vendorId)
+      const liveWorking = watched !== undefined && (watched.lastTurnOpen || now < watched.hotUntil)
+      let parentDshSessionId: string | null = childRec?.parentDshSessionId ?? null
+      if (parentDshSessionId === null) {
+        if (member.addedBy !== null) {
+          const addingWorker = workerByName.get(member.addedBy)
+          const addingRec =
+            addingWorker !== undefined
+              ? this.sidecar?.getLiveSubagentChildByVendorId?.(addingWorker.conversationId)
+              : undefined
+          parentDshSessionId = addingRec?.dshChildSessionId ?? rootDshSessionId
+        } else {
+          parentDshSessionId = rootDshSessionId
+        }
+      }
+      return {
+        dshSessionId: childRec?.dshChildSessionId ?? null,
+        parentDshSessionId,
+        liveWorking,
+      }
+    })
+  }
+
+  /** Read (and lazily adopt/sync) the latest `AcpSwarmView` for a root AGY session, or `null` if no swarm exists. */
+  async getSwarmSnapshot(info: {
+    readonly dshSessionId: string
+    readonly acpSessionId: string
+    readonly bindingGeneration?: number
+    readonly cwd?: string | undefined
+    readonly delegationDepth?: number | undefined
+  }): Promise<AcpSwarmView | null> {
+    if (this.disposed || typeof info.acpSessionId !== 'string' || !UUID_RE.test(info.acpSessionId)) return null
+    const swarmDir = resolveAgySwarmDir(info.acpSessionId, this.brainRoot)
+    if (!swarmDir) return null
+    const existingParent = this.parents.get(info.acpSessionId)
+    const stat = statSwarmFiles(swarmDir)
+    if (stat === null) {
+      if (existingParent !== undefined && existingParent.swarm.lastStamp !== null) {
+        existingParent.swarm.lastStamp = null
+        existingParent.swarm.parsed = null
+        existingParent.swarm.lastLatestSeq = 0
+        this.notifySwarmChanged(info.dshSessionId, existingParent)
+      }
+      return null
+    }
+    const parent = this.ensureParentState(info.acpSessionId, {
+      dshSessionId: info.dshSessionId,
+      bindingGeneration: info.bindingGeneration ?? 1,
+      parentCwd: info.cwd,
+      parentDelegationDepth: info.delegationDepth ?? 0,
+    })
+    if (!parent) return null
+    this.ensureTimers()
+    if (parent.swarm.lastStamp !== stat.stamp || parent.swarm.parsed === null) {
+      await this.syncSwarmForParent(parent, { isBootstrap: !existingParent })
+    }
+    return this.buildSwarmViewForParent(parent)
+  }
+
+  private syncSwarmForParent(
+    parent: ParentWatchState,
+    opts: { readonly isBootstrap?: boolean; readonly force?: boolean } = {},
+  ): Promise<boolean> {
+    const existing = this.swarmSyncInFlight.get(parent.acpSessionId)
+    if (existing !== undefined) return existing
+    const task = this.doSyncSwarmForParent(parent, opts).finally(() => {
+      if (this.swarmSyncInFlight.get(parent.acpSessionId) === task) {
+        this.swarmSyncInFlight.delete(parent.acpSessionId)
+      }
+    })
+    this.swarmSyncInFlight.set(parent.acpSessionId, task)
+    return task
+  }
+
+  private async doSyncSwarmForParent(
+    parent: ParentWatchState,
+    opts: { readonly isBootstrap?: boolean; readonly force?: boolean },
+  ): Promise<boolean> {
+    if (this.disposed) return false
+    const swarm = parent.swarm
+    const stat = statSwarmFiles(swarm.swarmDir)
+    if (stat === null) {
+      if (swarm.lastStamp !== null) {
+        swarm.lastStamp = null
+        swarm.parsed = null
+        swarm.lastLatestSeq = 0
+        this.notifySwarmChanged(parent.dshSessionId, parent)
+        return true
+      }
+      return false
+    }
+    if (!opts.force && stat.stamp === swarm.lastStamp && swarm.parsed !== null) {
+      return false
+    }
+    const parsed = readSwarmDiskState(swarm.swarmDir, parent.acpSessionId, (msg) => this.warn(msg))
+    swarm.lastStamp = stat.stamp
+    swarm.parsed = parsed
+    if (parsed === null) {
+      this.notifySwarmChanged(parent.dshSessionId, parent)
+      return true
+    }
+
+    const prevLatestSeq = swarm.lastLatestSeq
+    const newMessages =
+      !opts.isBootstrap && parsed.latestSeq > prevLatestSeq
+        ? parsed.messages.filter((m) => m.seq > prevLatestSeq)
+        : []
+    swarm.lastLatestSeq = Math.max(prevLatestSeq, parsed.latestSeq)
+    const wakeByBoard = extractBoardWakeTargets(newMessages, parsed.members)
+
+    const w = this.writer()
+    const rootDshSessionId = parent.dshSessionId
+    if (w && rootDshSessionId) {
+      const rawWorkers = parsed.members.filter(
+        (m) => m.role === 'worker' && m.conversationId !== parent.acpSessionId.toLowerCase(),
+      )
+      const orderedWorkers = sortWorkersTopologically(rawWorkers)
+      const workerSessionByName = new Map<string, { readonly dshSessionId: string; readonly delegationDepth: number }>()
+      const createdAtMs = parsed.createdAt ? Date.parse(parsed.createdAt) : NaN
+      const defaultCreatedAt = Number.isFinite(createdAtMs) ? createdAtMs : Date.now()
+
+      // Pass 1: Register all workers in topological order (parents before helpers)
+      // so nested `added_by` helpers can publish into their live parent worker's catalog.
+      const preparedInitialSteps = new Map<string, { tailer: SafeJsonlTailer; steps: NormalizedAgyStep[] }>()
+      for (const worker of orderedWorkers) {
+        const vendorId = worker.conversationId
+        const parentWorker = worker.addedBy !== null ? workerSessionByName.get(worker.addedBy) : undefined
+        const targetParentDshId = parentWorker?.dshSessionId ?? rootDshSessionId
+        const targetDepth =
+          parentWorker !== undefined ? parentWorker.delegationDepth + 1 : (parent.delegationDepth ?? 0) + 1
+        const childPath = resolveAgyTranscriptPath(vendorId, this.brainRoot)
+        const existingRec = this.sidecar?.getLiveSubagentChildByVendorId?.(vendorId)
+        const needsRegister =
+          existingRec === undefined ||
+          (existingRec.label === 'Subagent' && worker.name.length > 0 && worker.name !== 'Subagent')
+
+        let initialSteps: NormalizedAgyStep[] | undefined
+        if (needsRegister && opts.isBootstrap && childPath && existsSync(childPath)) {
+          const childTailer = new SafeJsonlTailer(
+            childPath,
+            resolveAgyFullTranscriptPath(vendorId, this.brainRoot),
+            (msg) => this.warn(msg),
+          )
+          const steps = normalizeAgyTranscriptSteps(childTailer.poll().records)
+          preparedInitialSteps.set(vendorId, { tailer: childTailer, steps })
+          initialSteps = steps
+        }
+
+        let rec = existingRec
+        if (needsRegister) {
+          rec = await w
+            .registerChild({
+              vendorChildId: vendorId,
+              parentDshSessionId: targetParentDshId,
+              rootAcpSessionId: parent.acpSessionId,
+              profileId: this.profileId,
+              profileKind: 'antigravity',
+              bindingGeneration: parent.bindingGeneration,
+              label: worker.name || 'Subagent',
+              cwd: parent.cwd,
+              delegationDepth: targetDepth,
+              transcriptPath: childPath ?? '',
+              createdAt: defaultCreatedAt,
+              initialSteps,
+            })
+            .catch((error: unknown) => {
+              this.warn(`dsh-acp: failed to register agy swarm worker ${worker.name} (${vendorId}): ${errorMessage(error)}`)
+              return existingRec
+            })
+        }
+        if (rec) {
+          workerSessionByName.set(worker.name, {
+            dshSessionId: rec.dshChildSessionId,
+            delegationDepth: rec.delegationDepth,
+          })
+        }
+        parent.knownChildIds.add(vendorId)
+        const entry = this.ensureChildTracked(vendorId, rec?.parentDshSessionId ?? targetParentDshId, false)
+        entry.rootDshSessionId = rootDshSessionId
+        entry.swarmAcpSessionId = parent.acpSessionId
+        const prepared = preparedInitialSteps.get(vendorId)
+        if (prepared) {
+          entry.tailer = prepared.tailer
+        }
+      }
+
+      // Pass 2: Drive worker lifecycle states (killed / working / waiting / stopped)
+      const now = Date.now()
+      for (const worker of orderedWorkers) {
+        const vendorId = worker.conversationId
+        const entry = this.children.get(vendorId)
+        if (!entry) continue
+        const rec = this.sidecar?.getLiveSubagentChildByVendorId?.(vendorId)
+        const isKilled = worker.killed || worker.phase === 'KILLED' || worker.desiredState === 'KILLED'
+        const isRunningPhase =
+          worker.phase === 'RUNNING' || (worker.phase.length === 0 && worker.desiredState === 'RUNNING')
+        const isWorkingMode = !isKilled && isRunningPhase && worker.wakeMode === 'working'
+        const isBoardWoken = !isKilled && wakeByBoard.has(worker.name)
+
+        if (isKilled) {
+          entry.hotUntil = 0
+          const { changed, records } = entry.tailer.poll()
+          if (changed || (opts.isBootstrap && records.length > 0)) {
+            await w
+              .syncSteps(vendorId, normalizeAgyTranscriptSteps(records), {
+                forceRunning: false,
+                isBootstrap: opts.isBootstrap === true,
+                fileMtimeMs: entry.tailer.lastMtimeMs,
+              })
+              .catch((error: unknown) => {
+                this.warn(`dsh-acp: failed to sync killed swarm worker ${worker.name}: ${errorMessage(error)}`)
+              })
+          }
+          entry.lastTurnOpen = false
+          if (!swarm.killedVendorIds.has(vendorId)) {
+            swarm.killedVendorIds.add(vendorId)
+            await w
+              .markChildTerminated(vendorId, { kind: 'aborted', message: `Swarm worker "${worker.name}" killed` })
+              .catch((error: unknown) => {
+                this.warn(`dsh-acp: failed to mark swarm worker ${worker.name} terminated: ${errorMessage(error)}`)
+              })
+          } else if (rec) {
+            w.setExternalRunning(rec.dshChildSessionId, false)
+          }
+          continue
+        }
+
+        swarm.killedVendorIds.delete(vendorId)
+
+        if (opts.isBootstrap) {
+          const prepared = preparedInitialSteps.get(vendorId)
+          const steps = prepared ? prepared.steps : normalizeAgyTranscriptSteps(entry.tailer.poll().records)
+          const res = await w
+            .syncSteps(vendorId, steps, {
+              forceRunning: false,
+              isBootstrap: true,
+              fileMtimeMs: entry.tailer.lastMtimeMs,
+            })
+            .catch((error: unknown) => {
+              this.warn(`dsh-acp: failed to sync bootstrapped swarm worker ${worker.name}: ${errorMessage(error)}`)
+              return undefined
+            })
+          if (res) {
+            entry.lastTurnOpen = res.turnOpen === true
+          }
+          // Only mark hot on bootstrap if genuinely active recently (not an old dormant swarm)
+          const recentTranscript =
+            entry.tailer.lastMtimeMs > 0 && now - entry.tailer.lastMtimeMs < 5 * 60_000
+          if (isWorkingMode && (recentTranscript || now - stat.latestMtimeMs < 60_000)) {
+            entry.hotUntil = Math.max(entry.hotUntil, now + WAKE_HOT_MS)
+            w.signalWakeRunning(vendorId)
+          }
+        } else if (isWorkingMode || isBoardWoken) {
+          entry.hotUntil = Math.max(entry.hotUntil, now + WAKE_HOT_MS)
+          w.signalWakeRunning(vendorId)
+          await this.pollSingleChild(vendorId, entry).catch((error: unknown) => {
+            this.warn(`dsh-acp: failed to poll active swarm worker ${worker.name}: ${errorMessage(error)}`)
+          })
+        } else {
+          // Idle waiting (`wake_mode: mentions | anything`) or stopped: sync any final transcript
+          // output without forcing running state so idle workers never spin.
+          const { changed, records } = entry.tailer.poll()
+          if (changed || entry.lastTurnOpen) {
+            const res = await w
+              .syncSteps(vendorId, normalizeAgyTranscriptSteps(records), {
+                forceRunning: false,
+                fileMtimeMs: entry.tailer.lastMtimeMs,
+              })
+              .catch((error: unknown) => {
+                this.warn(`dsh-acp: failed to sync waiting swarm worker ${worker.name}: ${errorMessage(error)}`)
+                return undefined
+              })
+            if (res) {
+              entry.lastTurnOpen = res.turnOpen === true
+            }
+          }
+          if (!entry.lastTurnOpen) {
+            entry.hotUntil = 0
+            if (rec) w.setExternalRunning(rec.dshChildSessionId, false)
+          }
+        }
+      }
+    }
+
+    this.notifySwarmChanged(parent.dshSessionId, parent)
+    return true
   }
 
   trackToolCall(info: {
@@ -965,8 +1401,26 @@ export class AntigravitySubagentTracker {
     this.pollingFast = true
     try {
       for (const parent of this.parents.values()) {
+        const now = Date.now()
+        const hasSwarmSub =
+          parent.dshSessionId !== undefined && (this.swarmSubscribers.get(parent.dshSessionId)?.size ?? 0) > 0
+        const hasActiveSwarm =
+          now < parent.swarm.hotUntil ||
+          hasSwarmSub ||
+          (parent.swarm.parsed !== null &&
+            parent.swarm.parsed.members.some(
+              (m) => m.role === 'worker' && !m.killed && m.phase !== 'KILLED' && m.desiredState !== 'KILLED',
+            ))
+        if (hasActiveSwarm) {
+          await this.syncSwarmForParent(parent).catch((error: unknown) => {
+            this.warn(`dsh-acp: fast swarm poll failed for ${parent.acpSessionId}: ${errorMessage(error)}`)
+          })
+        }
+
         const hasActiveChild = [...this.children.values()].some(
-          (c) => c.parentDshSessionId === parent.dshSessionId && (c.lastTurnOpen || Date.now() < c.hotUntil),
+          (c) =>
+            (c.parentDshSessionId === parent.dshSessionId || c.rootDshSessionId === parent.dshSessionId) &&
+            (c.lastTurnOpen || now < c.hotUntil),
         )
         if (!hasActiveChild && this.pendingSpawns.size === 0 && !parent.tailer.hasFileChanged()) continue
         const { changed, records } = parent.tailer.poll()
@@ -1033,6 +1487,11 @@ export class AntigravitySubagentTracker {
           await this.pollSingleChild(vendorId, entry)
         }
       }
+      for (const parent of this.parents.values()) {
+        await this.syncSwarmForParent(parent).catch((error: unknown) => {
+          this.warn(`dsh-acp: idle swarm poll failed for ${parent.acpSessionId}: ${errorMessage(error)}`)
+        })
+      }
     } finally {
       this.pollingIdle = false
     }
@@ -1052,9 +1511,23 @@ export class AntigravitySubagentTracker {
       fileMtimeMs: entry.tailer.lastMtimeMs,
     })
     if (!result) return
+    const prevTurnOpen = entry.lastTurnOpen
     entry.lastTurnOpen = result.turnOpen === true
+    const notifySwarmIfLinked = (): void => {
+      if (!entry.swarmAcpSessionId) return
+      const parent = this.parents.get(entry.swarmAcpSessionId)
+      if (!parent) return
+      if (changed) {
+        void this.syncSwarmForParent(parent).catch((error: unknown) => {
+          this.warn(`dsh-acp: swarm sync after worker activity failed (${entry.swarmAcpSessionId}): ${errorMessage(error)}`)
+        })
+      } else if (prevTurnOpen !== entry.lastTurnOpen) {
+        this.notifySwarmChanged(parent.dshSessionId, parent)
+      }
+    }
     if (entry.hotUntil !== wakeDeadline) {
       if (entry.hotUntil > Date.now()) w.signalWakeRunning(vendorId)
+      notifySwarmIfLinked()
       return
     }
     if (!inWakeWindow) entry.hotUntil = 0
@@ -1063,7 +1536,7 @@ export class AntigravitySubagentTracker {
       if (result.dshChildSessionId) w.setExternalRunning(result.dshChildSessionId, false)
       try {
         this.onChildSettled?.({
-          parentDshSessionId: entry.parentDshSessionId,
+          parentDshSessionId: entry.rootDshSessionId ?? entry.parentDshSessionId,
           vendorChildId: vendorId,
           dshChildSessionId: result.dshChildSessionId,
         })
@@ -1073,6 +1546,7 @@ export class AntigravitySubagentTracker {
         )
       }
     }
+    notifySwarmIfLinked()
   }
 
   private matchPendingSpawn(acpSessionId: string, spawnRecord: ParentSpawnRecord): PendingSpawnInfo | undefined {
@@ -1138,5 +1612,7 @@ export class AntigravitySubagentTracker {
     this.pendingSpawns.clear()
     this.children.clear()
     this.seenWakeToolCalls.clear()
+    this.swarmSubscribers.clear()
+    this.swarmSyncInFlight.clear()
   }
 }

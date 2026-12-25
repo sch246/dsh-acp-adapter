@@ -83,6 +83,13 @@ describe('client contribution', () => {
       remoteAccess: { source: () => ({ getSnapshot: () => mayReadChild }) },
       workspaces,
       uiWorkspace: { openSession },
+      sidebarRight: {
+        mounted: { getSnapshot: () => undefined, subscribe: () => () => {} },
+        openTabs: { getSnapshot: () => [], subscribe: () => () => {} },
+        openTab: () => undefined,
+        closeIn: () => undefined,
+      },
+      sidebarRightTabs: { register: () => () => {} },
       effect: (fn: () => unknown) => {
         void fn()
       },
@@ -125,13 +132,14 @@ describe('client contribution', () => {
     expect(uiInjects).toEqual(
       expect.arrayContaining([
         [...inject, 'remote.dshAcp'],
+        ['sidebarRightTabs'],
         ['modelDirectories'],
         ['remote.subagents', 'uiSession'],
         ['uiSession'],
         ['inputTriggers'],
       ]),
     )
-    expect(uiInjects).toHaveLength(5)
+    expect(uiInjects).toHaveLength(6)
     expect(definitions.map((definition) => definition.kind).sort()).toEqual([
       'acp-activity',
       'acp-activity-live',

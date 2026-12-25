@@ -141,6 +141,52 @@ describe('narrowSubprocessSeam 结构化窄化', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('unwraps nested Cordis traceable proxies when resolving a Loader-mounted LocalSubprocessRuntime', async () => {
+    const { symbols } = await import('@deepseek-ai/cordis')
+    const subMod = await import('@deepseek-ai/dsh-subprocess-local')
+    const root = new Context()
+    const child = root.plugin(subMod.LocalSubprocessRuntime)
+    const loaderEntry = {
+      options: { name: '@deepseek-ai/dsh-subprocess-local' },
+      moduleNamespace: subMod,
+    }
+    try {
+      await child.await()
+      Object.defineProperty(child.ctx.fiber, 'entry', { value: loaderEntry, configurable: true })
+      const consumer = root.plugin({ apply() {} })
+      await consumer.await()
+      expect(resolveSubprocessSeam(consumer.ctx)).toMatchObject({ ok: true, seam: { localExecution: true } })
+
+      // Simulate the engine Cordis runtime's nested shadow/traceable proxy chain, where
+      // Object.getPrototypeOf(provider)?.constructor is Object and two symbols.original hops
+      // are needed to reach the underlying LocalSubprocessRuntime instance.
+      const realProvider = consumer.ctx.reflect.store[consumer.ctx[Context.isolate].subprocess!]?.value
+      const wrapShadow = (target: object): object =>
+        new Proxy(Object.create(null) as object, {
+          get(_t, prop) {
+            if (prop === symbols.original) return target
+            return Reflect.get(target, prop, target)
+          },
+        })
+      const doubleWrapped = wrapShadow(wrapShadow(realProvider as object))
+      const originalGet = consumer.ctx.get.bind(consumer.ctx)
+      const spy = vi.spyOn(consumer.ctx, 'get').mockImplementation(((name: string, strict?: boolean) => {
+        if (name === 'subprocess') return doubleWrapped
+        return originalGet(name as never, strict)
+      }) as typeof consumer.ctx.get)
+      try {
+        expect(Object.getPrototypeOf(consumer.ctx.get('subprocess'))?.constructor?.name).not.toBe(
+          'LocalSubprocessRuntime',
+        )
+        expect(resolveSubprocessSeam(consumer.ctx)).toMatchObject({ ok: true, seam: { localExecution: true } })
+      } finally {
+        spy.mockRestore()
+      }
+    } finally {
+      await root.fiber.dispose()
+    }
+  })
 })
 
 describe('真 spawn scrubbed-parent 实证（AcpAgentProcess 生产路径）', () => {

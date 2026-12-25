@@ -17,7 +17,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createRequire } from 'node:module'
 import { ACP_SUBPROCESS_UNAVAILABLE_MESSAGE, narrowSubprocessSeam } from '../../runtime/process/subprocess.ts'
 import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.ts'
-import { getServiceProviderMeta } from '../kernel-seam.ts'
+import { getServiceProviderMeta, unwrapServiceIdentity } from '../kernel-seam.ts'
 
 /**
  * 解析一次 `ctx.subprocess`。宿主 composition 必须加载 subprocess-local provider
@@ -35,8 +35,9 @@ export function resolveSubprocessSeam(ctx: Context): SubprocessSeamResolution {
 
 /** Resolve the actual provider, including Loader-mounted source scaffolds with their own module identity. */
 function isHostLocal(ctx: Context, provider: unknown): boolean {
-  if (!provider || typeof provider !== 'object') return false
-  const ctor: unknown = Object.getPrototypeOf(provider)?.constructor
+  const raw = unwrapServiceIdentity(provider)
+  if (!raw || typeof raw !== 'object') return false
+  const ctor: unknown = Object.getPrototypeOf(raw)?.constructor
   if (typeof ctor !== 'function' || ctor.name !== 'LocalSubprocessRuntime') return false
   const providerMeta = getServiceProviderMeta(ctx, 'subprocess')
   if (providerMeta?.pluginName === '@deepseek-ai/dsh-subprocess-local') {

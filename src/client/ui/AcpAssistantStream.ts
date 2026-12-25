@@ -52,7 +52,10 @@ import {
 } from './acp-chat-normalization.ts'
 export { activityBoundaries, finalAnswerStart } from './acp-chat-normalization.ts'
 
-type Dependencies = Pick<ActivityNodeProps, 'journalHub' | 't' | 'onOpenProjectedChild' | 'jsonStringWrapping'> & {
+type Dependencies = Pick<
+  ActivityNodeProps,
+  'journalHub' | 't' | 'onOpenProjectedChild' | 'onOpenSwarmBoard' | 'jsonStringWrapping'
+> & {
   readonly forkAt?: (sessionId: string, seq: number) => void
   readonly auditVisibility?: AcpAuditViewVisibility
 }

@@ -1,0 +1,42 @@
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-tertiary);
+}
+
+.dotWorking {
+  background: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
+  animation: swarmPulse 2.2s ease-out infinite;
+}
+
+.label {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@keyframes swarmPulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--dsw-alias-state-business-primary) 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--dsw-alias-state-business-primary) 0%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dotWorking {
+    animation: none;
+  }
+}

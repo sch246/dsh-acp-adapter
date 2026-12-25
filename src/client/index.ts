@@ -91,6 +91,9 @@ import { ACP_SETTINGS_NS } from './data/logic.ts'
 import type { AcpSettings } from './data/logic.ts'
 import { AcpAuditVisibilityGate, createAcpAuditView } from './ui/AcpAuditHeaderAction.ts'
 import { AcpAuditViewVisibility } from './ui/audit-view-visibility.ts'
+import { SwarmSessionHub, type AcpSwarmRemote } from './data/swarm-store.ts'
+import { AgySwarmBoard, AgySwarmBoardTitle, SWARM_TAB_ID, SWARM_TAB_KIND } from './ui/AgySwarmBoard.ts'
+import { AgySwarmHeaderAction } from './ui/AgySwarmHeaderAction.ts'
 import { createAcpJsonStringWrapping, type AcpJsonStringWrapping } from './ui/json-tree.ts'
 import { en, zh } from './ui/locales.ts'
 import type { AcpRemoteLike } from './data/acp-remote.ts'
@@ -165,6 +168,9 @@ async function registerUi(ctx: ClientContext): Promise<void> {
     ),
   )
   const journalHub = new AcpActivityJournalHub(acpRemote, ctx.remote)
+  const swarmHub = new SwarmSessionHub(acpRemote as unknown as AcpSwarmRemote, ctx.remote)
+  ctx.effect(() => () => swarmHub.dispose(), 'dsh-acp: swarm session hub')
+  const acpT = ctx.locale.bind('acpActivity')
   const sessions = ctx.get('sessions') as unknown as ISessions
   const workspaces = ctx.get('workspaces') as unknown as IWorkspaces
   const openProjectedChild = (parentSessionId: string, childSessionId: string): void => {
@@ -174,6 +180,74 @@ async function registerUi(ctx: ClientContext): Promise<void> {
       mode: 'one-shot',
     })
   }
+  let swarmTabRegistered = false
+  const openSwarmBoard = (sessionId: string): void => {
+    const mounted = ctx.sidebarRight.mounted.getSnapshot()
+    if (mounted !== sessionId || !swarmTabRegistered) return
+    ctx.sidebarRight.openTab(SWARM_TAB_KIND, { revealIfOpened: true })
+  }
+  ctx.slots.inject('conversation.session.header.utilities', () =>
+    ctx.slots.register(
+      {
+        name: 'conversation.session.header.utilities',
+        id: 'dsh-acp-swarm-board',
+        order: 45,
+        locale: 'acpActivity',
+        inject: () => ({
+          swarmHub,
+          onOpenBoard: openSwarmBoard,
+        }),
+      },
+      AgySwarmHeaderAction,
+    ),
+  )
+  ctx.inject(['sidebarRightTabs'], (swarmTabCtx) => {
+    swarmTabCtx.effect(() => {
+      const register = swarmTabCtx.sidebarRightTabs?.register
+      if (typeof register !== 'function') return () => {}
+      const disposeTab = register.call(swarmTabCtx.sidebarRightTabs, {
+        id: SWARM_TAB_ID,
+        kind: SWARM_TAB_KIND,
+        title: () => acpT('swarmBoardTitle'),
+      })
+      swarmTabRegistered = true
+      return () => {
+        swarmTabRegistered = false
+        const openTabs = ctx.sidebarRight?.openTabs?.getSnapshot?.() ?? []
+        for (const tab of openTabs) {
+          if (tab.kind === SWARM_TAB_KIND) {
+            ctx.sidebarRight.closeIn?.(tab.sessionId, tab.tabId)
+          }
+        }
+        disposeTab()
+      }
+    }, 'dsh-acp: swarm board sidebar tab')
+    swarmTabCtx.slots.inject('sidebar.right.pane.tab', () =>
+      swarmTabCtx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab',
+          key: SWARM_TAB_ID,
+          locale: 'acpActivity',
+          inject: () => ({
+            swarmHub,
+            onOpenMember: openProjectedChild,
+          }),
+        },
+        AgySwarmBoard,
+      ),
+    )
+    swarmTabCtx.slots.inject('sidebar.right.pane.tab.title', () =>
+      swarmTabCtx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab.title',
+          key: SWARM_TAB_ID,
+          locale: 'acpActivity',
+          inject: () => ({ swarmHub }),
+        },
+        AgySwarmBoardTitle,
+      ),
+    )
+  })
   ctx.effect(
     () =>
       ctx.on(
@@ -392,10 +466,11 @@ async function registerUi(ctx: ClientContext): Promise<void> {
   installNativeToolRenderer(ctx)
   installAcpAssistantStream(ctx, {
     journalHub,
-    t: ctx.locale.bind('acpActivity'),
+    t: acpT,
     jsonStringWrapping,
     auditVisibility,
     onOpenProjectedChild: openProjectedChild,
+    onOpenSwarmBoard: openSwarmBoard,
     forkAt: (sessionId, seq) => {
       void nativeFork.fork(sessionId as SessionId, seq)
     },
@@ -409,10 +484,12 @@ async function registerUi(ctx: ClientContext): Promise<void> {
         inject: (): {
           readonly journalHub: AcpActivityJournalHub
           readonly onOpenProjectedChild: (parentSessionId: string, childSessionId: string) => void
+          readonly onOpenSwarmBoard: (sessionId: string) => void
           readonly jsonStringWrapping: AcpJsonStringWrapping
         } => ({
           journalHub,
           onOpenProjectedChild: openProjectedChild,
+          onOpenSwarmBoard: openSwarmBoard,
           jsonStringWrapping,
         }),
       },

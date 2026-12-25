@@ -568,19 +568,76 @@ export class AntigravityLiveSubagentWriter {
     }
   }
 
+  private resolveRootDshSessionId(record: LiveSubagentChildRecord): string {
+    let current = record.parentDshSessionId
+    const visited = new Set<string>([record.dshChildSessionId])
+    for (let depth = 0; depth < 16; depth++) {
+      if (visited.has(current)) break
+      visited.add(current)
+      const parentRec = this.sidecar?.getLiveSubagentChildByDshSessionId?.(current)
+      if (!parentRec) break
+      current = parentRec.parentDshSessionId
+    }
+    return current
+  }
+
   private resolveSenderSessionId(senderVendorId: string, record: LiveSubagentChildRecord): SessionId | undefined {
     if (typeof senderVendorId !== 'string' || senderVendorId.length === 0) return undefined
-    if (senderVendorId === record.rootAcpSessionId) return SessionId(record.parentDshSessionId)
+    if (senderVendorId === record.rootAcpSessionId) return SessionId(this.resolveRootDshSessionId(record))
     const peer = this.sidecar?.getLiveSubagentChildByVendorId?.(senderVendorId)
-    if (peer && peer.parentDshSessionId === record.parentDshSessionId) return SessionId(peer.dshChildSessionId)
+    if (
+      peer &&
+      (peer.parentDshSessionId === record.parentDshSessionId || peer.rootAcpSessionId === record.rootAcpSessionId)
+    )
+      return SessionId(peer.dshChildSessionId)
     return undefined
   }
 
   private resolveSenderLabel(senderVendorId: string, record: LiveSubagentChildRecord): string | undefined {
     if (senderVendorId === record.rootAcpSessionId) return undefined
     const peer = this.sidecar?.getLiveSubagentChildByVendorId?.(senderVendorId)
-    if (peer && peer.label) return peer.label
+    if (
+      peer &&
+      peer.label &&
+      (peer.parentDshSessionId === record.parentDshSessionId || peer.rootAcpSessionId === record.rootAcpSessionId)
+    )
+      return peer.label
     return undefined
+  }
+
+  private async publishChildCatalogWithParent(
+    sessionHeader: SessionHeader,
+    parentDshSessionId: string,
+    label: string,
+    visited = new Set<string>(),
+  ): Promise<boolean> {
+    if (!this.publishChild) return false
+    const parentSid = SessionId(parentDshSessionId)
+    let parent = this.sessions.get(parentSid)
+    let openedTransientParent = false
+    if (parent === undefined && !visited.has(parentDshSessionId)) {
+      const parentRec = this.sidecar?.getLiveSubagentChildByDshSessionId?.(parentDshSessionId)
+      if (parentRec !== undefined) {
+        visited.add(parentDshSessionId)
+        parent = await this.ensureLiveSession(parentRec)
+        openedTransientParent = !this.runningSessions.has(parentDshSessionId)
+      }
+    }
+    try {
+      if (parent !== undefined) {
+        await this.sessions.flush(parent)
+      }
+      await this.publishChild(sessionHeader, boundedText(label || 'Subagent', 256))
+      return true
+    } finally {
+      if (openedTransientParent) {
+        const detach = this.ownedDetachers.get(parentDshSessionId)
+        if (detach) {
+          this.ownedDetachers.delete(parentDshSessionId)
+          await detach()
+        }
+      }
+    }
   }
 
   /**
@@ -771,13 +828,16 @@ export class AntigravityLiveSubagentWriter {
 
     if (!state.catalogPublished && this.publishChild) {
       try {
-        const parent = this.sessions.get(SessionId(record.parentDshSessionId))
-        if (parent !== undefined) {
-          await this.sessions.flush(parent)
+        if (
+          await this.publishChildCatalogWithParent(
+            session.header,
+            record.parentDshSessionId,
+            record.label || 'Subagent',
+          )
+        ) {
+          state.catalogPublished = true
+          stateChanged = true
         }
-        await this.publishChild(session.header, boundedText(record.label || 'Subagent', 256))
-        state.catalogPublished = true
-        stateChanged = true
       } catch (error) {
         this.log?.warn?.(
           `dsh-acp: antigravity live child catalog publish deferred for ${record.dshChildSessionId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -821,11 +881,16 @@ export class AntigravityLiveSubagentWriter {
 
       if (!state.catalogPublished && this.publishChild) {
         try {
-          const parent = this.sessions.get(SessionId(freshRecord.parentDshSessionId))
-          if (parent !== undefined) await this.sessions.flush(parent)
-          await this.publishChild(session.header, boundedText(freshRecord.label || 'Subagent', 256))
-          state.catalogPublished = true
-          stateDirty = true
+          if (
+            await this.publishChildCatalogWithParent(
+              session.header,
+              freshRecord.parentDshSessionId,
+              freshRecord.label || 'Subagent',
+            )
+          ) {
+            state.catalogPublished = true
+            stateDirty = true
+          }
         } catch (error) {
           this.warn(
             `dsh-acp: antigravity live child catalog publish retry failed for ${freshRecord.dshChildSessionId}: ${error instanceof Error ? error.message : String(error)}`,
