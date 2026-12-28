@@ -230,6 +230,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
           locale: 'acpActivity',
           inject: () => ({
             swarmHub,
+            mountedSession: ctx.sidebarRight.mounted,
             onOpenMember: openProjectedChild,
           }),
         },
@@ -242,7 +243,10 @@ async function registerUi(ctx: ClientContext): Promise<void> {
           name: 'sidebar.right.pane.tab.title',
           key: SWARM_TAB_ID,
           locale: 'acpActivity',
-          inject: () => ({ swarmHub }),
+          inject: () => ({
+            swarmHub,
+            mountedSession: ctx.sidebarRight.mounted,
+          }),
         },
         AgySwarmBoardTitle,
       ),

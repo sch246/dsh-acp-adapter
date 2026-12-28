@@ -86,6 +86,44 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+interface ActivityMcpEnvelope {
+  readonly server?: string
+  readonly tool: string
+  readonly arguments: Record<string, unknown>
+  readonly antigravityWrapper: boolean
+}
+
+function mcpEnvelope(raw: unknown): ActivityMcpEnvelope | undefined {
+  if (!record(raw)) return undefined
+  if (typeof raw.tool === 'string' && raw.tool.trim() !== '' && record(raw.arguments)) {
+    return {
+      ...(typeof raw.server === 'string' ? { server: raw.server } : {}),
+      tool: raw.tool,
+      arguments: raw.arguments,
+      antigravityWrapper: false,
+    }
+  }
+  if (
+    typeof raw.ServerName === 'string' &&
+    raw.ServerName.trim() !== '' &&
+    typeof raw.ToolName === 'string' &&
+    raw.ToolName.trim() !== '' &&
+    (raw.Arguments === undefined || record(raw.Arguments))
+  ) {
+    return {
+      server: raw.ServerName,
+      tool: raw.ToolName,
+      arguments: record(raw.Arguments) ? raw.Arguments : {},
+      antigravityWrapper: true,
+    }
+  }
+  return undefined
+}
+
+function normalizeActivityToolName(name: string): string {
+  return name.replace(/^mcp__.+?__/, '').replace(/^[a-f0-9]{8,}_/, '')
+}
+
 function statusLabel(status: AcpActivityView['status'], t: ActivityNodeProps['t']): string {
   const key = {
     running: 'activity.status.running',
@@ -165,10 +203,19 @@ function toolDisplayContent(value: Record<string, unknown>, failed: boolean): un
  */
 function terminalDetail(row: AcpActivityView, value: unknown): TerminalDetail | undefined {
   if (!record(value)) return undefined
+  const envelope = mcpEnvelope(value.rawInput)
+  if (envelope !== undefined && !/^(bash|pwsh|exec_command|shell)$/i.test(normalizeActivityToolName(envelope.tool)))
+    return undefined
   const hostOutcome = activityHostTerminalOutcome(value, row.ownerDshSessionId)
-  const rawInput = record(value.rawInput) ? value.rawInput : undefined
+  const rawInput = envelope !== undefined ? envelope.arguments : record(value.rawInput) ? value.rawInput : undefined
   const rawOutput = record(value.rawOutput) ? value.rawOutput : undefined
   const command = typeof rawInput?.command === 'string' ? rawInput.command : undefined
+  const cwd =
+    typeof rawInput?.cwd === 'string'
+      ? rawInput.cwd
+      : typeof rawInput?.workdir === 'string'
+        ? rawInput.workdir
+        : undefined
   const formatted =
     typeof value.formatted_output === 'string'
       ? value.formatted_output
@@ -213,7 +260,7 @@ function terminalDetail(row: AcpActivityView, value: unknown): TerminalDetail | 
 
   return {
     command: command ?? row.presentation,
-    ...(typeof rawInput?.cwd === 'string' ? { cwd: rawInput.cwd } : {}),
+    ...(cwd === undefined ? {} : { cwd }),
     ...(output === undefined ? {} : { output }),
     ...(exitCode === undefined ? {} : { exitCode }),
     ...(signal === undefined ? {} : { signal }),
@@ -371,6 +418,10 @@ function activityTitle(row: AcpActivityView, t: ActivityNodeProps['t']): string 
   const detail = detailValue(row)
   if (row.kind === 'tool' && record(detail) && detail.titleSource === 'adapter-fallback')
     return t('activity.title.tool')
+  if (row.kind === 'tool' && record(detail) && (row.presentation === 'bash' || row.presentation === 'call_mcp_tool')) {
+    const envelope = mcpEnvelope(detail.rawInput)
+    if (envelope?.antigravityWrapper === true) return normalizeActivityToolName(envelope.tool)
+  }
   if (toolContentIdentity(row) === undefined) return row.presentation
   if (row.kind === 'terminal') return t('activity.title.terminal')
   if (row.kind === 'resource') return t('activity.title.resource')
@@ -1220,14 +1271,15 @@ export function nativeActivityToolBlock(
       )
     : []
   const raw = detail.rawInput
-  const mcp = record(raw) && typeof raw.tool === 'string' && record(raw.arguments)
-  let input: unknown = mcp ? raw.arguments : raw
+  const envelope = mcpEnvelope(raw)
+  const mcp = envelope !== undefined
+  let input: unknown = envelope !== undefined ? envelope.arguments : raw
   const presentation = translateOutput === undefined ? row.presentation : activityTitle(row, translateOutput)
   let name = typeof detail.toolName === 'string' ? detail.toolName : presentation
   if (detail.toolSource === 'claude:Edit') name = 'edit'
   else if (detail.toolSource === 'claude:Write') name = 'write'
-  if (mcp) name = String(raw.tool)
-  name = name.replace(/^mcp__.+?__/, '').replace(/^[a-f0-9]{8,}_/, '')
+  if (envelope !== undefined) name = envelope.tool
+  name = normalizeActivityToolName(name)
   const command = record(input) ? (input.command ?? input.cmd) : undefined
   const terminal = terminalDetail(row, value)
   const diffs = activityDiffs(row, value)
@@ -1235,13 +1287,19 @@ export function nativeActivityToolBlock(
   let meta: unknown
   if (typeof command === 'string' && (!mcp || /^(bash|pwsh|exec_command|shell)$/i.test(name))) {
     name = /^(pwsh|powershell)$/i.test(name) ? 'pwsh' : 'bash'
+    const existingDescription =
+      record(input) && typeof input.description === 'string' && input.description.trim() !== ''
+        ? input.description
+        : undefined
     input = {
       ...(record(input) ? input : {}),
       command,
       ...(terminal?.cwd === undefined ? {} : { workdir: terminal.cwd }),
       // Native shell results with unknown exit status use the generic body;
       // do not fabricate a successful exit just to obtain a terminal card.
-      ...(terminal?.exitCode === undefined && terminal?.signal === undefined ? {} : { description: presentation }),
+      ...(terminal?.exitCode === undefined && terminal?.signal === undefined
+        ? {}
+        : { description: existingDescription ?? presentation }),
     }
   } else if (diffs.length > 0) {
     name = diffs.every((diff) => diff.oldText === null) ? 'write' : 'edit'
@@ -1255,7 +1313,7 @@ export function nativeActivityToolBlock(
     }
     meta = { diffs }
   } else if (
-    detail.toolKind === 'read' &&
+    (detail.toolKind === 'read' || (mcp && name === 'read')) &&
     typeof file === 'string' &&
     record(input) &&
     input.pattern === undefined &&

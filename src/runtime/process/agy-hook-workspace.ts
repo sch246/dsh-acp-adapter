@@ -150,7 +150,9 @@ export async function openAgyHookWorkspace(
     if (handlers.enableLifecycleHooks) {
       hooks.dshAcpAdapterBridge = {
         enabled: true,
-        PostToolUse: [{ matcher: '^send_message$', hooks: [{ type: 'command', command, timeout: 15 }] }],
+        PostToolUse: [
+          { matcher: '^(send_message|post_message|swarm_wait)$', hooks: [{ type: 'command', command, timeout: 15 }] },
+        ],
         PreInvocation: [{ type: 'command', command, timeout: 15 }],
         PostInvocation: [{ type: 'command', command, timeout: 15 }],
         Stop: [{ type: 'command', command, timeout: 1860 }],

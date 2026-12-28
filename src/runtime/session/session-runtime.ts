@@ -14,7 +14,12 @@ import type { AcpConnectionSpec, AcpSpawnPlanView } from '../process/types.ts'
 import type { SubprocessSeam } from '../process/subprocess.ts'
 import type { AgyPreToolUseInput, AgyPreToolUseReply } from '../process/agy-pre-tool-use.ts'
 import { AgyPreToolCalls } from './agy-pre-tool.ts'
-import { AgyHookBridge, type AgyExecutionPhase, type AgyHookBridgeState } from './agy-hook-bridge.ts'
+import {
+  AgyHookBridge,
+  hasActiveAgySwarm,
+  type AgyExecutionPhase,
+  type AgyHookBridgeState,
+} from './agy-hook-bridge.ts'
 import {
   AgySessionPayloadStore,
   type AgyPayloadStoreOptions,
@@ -607,6 +612,19 @@ export class AcpSessionRuntime {
     return false
   }
 
+  private hasObservedAgySwarmActivity(): boolean {
+    const snapshots = this.promptToolSnapshots
+    if (snapshots !== undefined) {
+      for (const call of snapshots.values()) {
+        const name = call.name ?? call.title ?? ''
+        if (name === 'swarm' || name === 'post_message' || name === 'swarm_wait') {
+          return true
+        }
+      }
+    }
+    return hasActiveAgySwarm(this.sessionId)
+  }
+
   private createAgyHookBridge(): AgyHookBridge {
     return new AgyHookBridge({
       ...(this.options.agyStopHoldMs === undefined ? {} : { stopHoldMs: this.options.agyStopHoldMs }),
@@ -618,6 +636,7 @@ export class AcpSessionRuntime {
       getSessionId: () => this.sessionId,
       getTranscriptPath: () => (this.sessionId ? resolveAgyTranscriptPath(this.sessionId) : undefined),
       hasBackgroundWork: () => this.hasObservedAgyBackgroundWork(),
+      hasActiveSwarm: () => this.hasObservedAgySwarmActivity(),
       onStateChange: (state) => this.options.onAgyStateChange?.(state),
       onWarn: (message) => this.options.onProcessWarn?.(message),
     })
@@ -2034,8 +2053,14 @@ export class AcpSessionRuntime {
       (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
     ) {
       if (
-        update.sessionUpdate === 'tool_call_update' &&
-        (update.status === 'completed' || update.status === 'failed')
+        (update.sessionUpdate === 'tool_call_update' &&
+          (update.status === 'completed' || update.status === 'failed')) ||
+        update.name === 'swarm' ||
+        update.name === 'post_message' ||
+        update.name === 'swarm_wait' ||
+        update.title === 'swarm' ||
+        update.title === 'post_message' ||
+        update.title === 'swarm_wait'
       ) {
         this.agyHookBridge?.notifyBackgroundActivity()
       }

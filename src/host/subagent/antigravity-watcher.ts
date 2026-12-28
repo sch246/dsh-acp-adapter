@@ -999,6 +999,23 @@ export class AntigravitySubagentTracker {
     swarm.lastLatestSeq = Math.max(prevLatestSeq, parsed.latestSeq)
     const wakeByBoard = extractBoardWakeTargets(newMessages, parsed.members)
 
+    if (!opts.isBootstrap && newMessages.length > 0) {
+      const nonCoordinatorMsg = newMessages.find((m) => m.agent !== 'coordinator')
+      if (nonCoordinatorMsg !== undefined) {
+        const senderMember = parsed.members.find((m) => m.name === nonCoordinatorMsg.agent)
+        try {
+          this.onChildSettled?.({
+            parentDshSessionId: parent.dshSessionId,
+            vendorChildId: senderMember?.conversationId ?? parent.acpSessionId,
+          })
+        } catch (error) {
+          this.warn(
+            `dsh-acp: swarm board wakeup callback failed for ${parent.acpSessionId}: ${errorMessage(error)}`,
+          )
+        }
+      }
+    }
+
     const w = this.writer()
     const rootDshSessionId = parent.dshSessionId
     if (w && rootDshSessionId) {

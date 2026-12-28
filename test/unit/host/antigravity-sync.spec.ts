@@ -217,4 +217,109 @@ describe('AntigravityMainTranscriptSync', () => {
     expect(second).toEqual({ checkpoints: 0, externalTurns: 0, watermark: 5 })
     expect(flush).toHaveBeenCalledTimes(1)
   })
+
+  it('skips DSH-originated prompts after restart/crash without projecting <USER_REQUEST> context blobs, while still projecting CHECKPOINT and genuine external CLI turns cleanly', async () => {
+    const brainRoot = await makeTempDir('dsh-agy-brain-')
+    const acpId = '22222222-3333-4444-5555-666666666666'
+    const dshId = 'dsh-main-2'
+    const transcriptPath = resolveAgyTranscriptPath(acpId, brainRoot)!
+    const { mkdir } = await import('node:fs/promises')
+    const { dirname } = await import('node:path')
+    await mkdir(dirname(transcriptPath), { recursive: true })
+
+    const lines = [
+      // Case 1: DSH prompt immediately followed by compaction CHECKPOINT (no PLANNER_RESPONSE before checkpoint)
+      {
+        step_index: 10,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content:
+          '<USER_REQUEST>\n\nComplete current DSH model context projection. This replaces earlier DSH runtime-context and skill-catalog projections for this ACP session; it does not add tools or permissions:\n\n你好\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T23:01:25+08:00.\n</ADDITIONAL_METADATA>',
+      },
+      { step_index: 11, type: 'CHECKPOINT', status: 'DONE', content: 'compacted summary' },
+      // Case 2: DSH prompt + reply already rendered natively in DSH before crash (watermark lagged behind)
+      {
+        step_index: 12,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content:
+          '<USER_REQUEST>\n\nCurrent DSH tools connection: MCP server dshteam_1c07a995c3937225.\n\n重启了dsh\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T23:39:16+08:00.\n</ADDITIONAL_METADATA>',
+      },
+      { step_index: 13, type: 'PLANNER_RESPONSE', status: 'DONE', content: '收到喵，已经无损恢复' },
+      // Case 3: Genuine external agy CLI turn wrapped by AGY in <USER_REQUEST>...</USER_REQUEST>
+      {
+        step_index: 14,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content:
+          '<USER_REQUEST>\n外部终端里问的问题\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T23:45:00+08:00.\n</ADDITIONAL_METADATA>',
+      },
+      { step_index: 15, type: 'PLANNER_RESPONSE', status: 'DONE', content: '外部终端的回答' },
+    ]
+    await writeFile(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8')
+
+    // Pre-seed DSH session with the native turn already rendered before crash
+    const events: Array<{ type: string; seq: number; data: unknown }> = [
+      {
+        type: 'user/message',
+        seq: 1,
+        data: { id: 'native-u1', role: 'user', content: [{ type: 'text', text: '重启了dsh' }], source: { kind: 'user' } },
+      },
+      {
+        type: 'assistant/message',
+        seq: 2,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { id: 'native-a1', role: 'assistant', content: [{ type: 'text', text: '收到喵，已经无损恢复' }] },
+        },
+      },
+      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'stop' } } },
+    ]
+    const fakeSession = {
+      append(type: string, data: unknown) {
+        events.push({ type, seq: events.length + 1, data })
+      },
+      snapshotEvents() {
+        return events
+      },
+    }
+    const flush = vi.fn(async () => undefined)
+    let persistedWatermark: number | undefined
+    const sidecar = {
+      readAgyMainSyncState: () =>
+        persistedWatermark === undefined
+          ? undefined
+          : { dshSessionId: dshId, acpSessionId: acpId, lastSyncedStepIndex: persistedWatermark, updatedAt: Date.now() },
+      writeAgyMainSyncState: (state: { lastSyncedStepIndex: number }) => {
+        persistedWatermark = state.lastSyncedStepIndex
+      },
+    }
+
+    const sync = new AntigravityMainTranscriptSync({
+      sidecar: sidecar as never,
+      sessions: { get: () => fakeSession as never, flush },
+      brainRoot,
+      profileId: 'antigravity',
+    })
+
+    const res = await sync.syncSession(dshId, acpId, { syncFromStart: true })
+    expect(res).toEqual({ checkpoints: 1, externalTurns: 1, watermark: 15 })
+
+    const extUsers = events.filter(
+      (e) => e.type === 'user/message' && String((e.data as { id?: string }).id ?? '').includes(':agy-ext:user:'),
+    )
+    expect(extUsers).toHaveLength(1)
+    expect(((extUsers[0]!.data as { content: Array<{ text: string }> }).content[0]!.text)).toBe('外部终端里问的问题')
+
+    const extAssts = events.filter(
+      (e) =>
+        e.type === 'assistant/message' &&
+        String((e.data as { message?: { id?: string } }).message?.id ?? '').includes(':agy-ext:asst:'),
+    )
+    expect(extAssts).toHaveLength(1)
+    expect(((extAssts[0]!.data as { message: { content: Array<{ text: string }> } }).message.content[0]!.text)).toBe(
+      '外部终端的回答',
+    )
+  })
 })

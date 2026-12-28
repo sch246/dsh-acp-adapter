@@ -67,6 +67,31 @@ const CHECKPOINT_PREVIEW_CHARS = 2_000
 const SYNC_POLL_MS = 5_000
 const DSH_TURN_SETTLE_DELAY_MS = 250
 
+const DSH_USER_INPUT_MARKERS = [
+  'Current DSH tools connection: MCP server ',
+  'Complete current DSH model context projection. This replaces earlier DSH runtime-context and skill-catalog projections for this ACP session;',
+  'Current host instructions (replace earlier host instructions for this request).',
+  'The host context has changed. Apply the current host instructions and context before continuing.',
+] as const
+
+const DSH_TIME_CONTEXT_RE = /Time sampled while preparing turn \d+, step \d+:/
+
+/** Detect DSH ACP-dispatched prompts recorded in AGY's transcript so restart/crash recovery never re-projects them as external user turns. */
+export function isDshOriginatedUserInput(content: unknown): boolean {
+  if (typeof content !== 'string' || content.length === 0) return false
+  return DSH_USER_INPUT_MARKERS.some((marker) => content.includes(marker)) || DSH_TIME_CONTEXT_RE.test(content)
+}
+
+/** Strip AGY's outer `<USER_REQUEST>...</USER_REQUEST>` and trailing `<ADDITIONAL_METADATA>` envelope when present. */
+export function unwrapAgyUserRequest(content: unknown): string {
+  if (typeof content !== 'string') return ''
+  const trimmed = content.trim()
+  if (!trimmed.startsWith('<USER_REQUEST>')) return content
+  const closeIdx = trimmed.indexOf('</USER_REQUEST>')
+  if (closeIdx < 0) return content
+  return trimmed.slice('<USER_REQUEST>'.length, closeIdx).trim()
+}
+
 export type ProjectableMainSegment =
   | { readonly kind: 'checkpoint'; readonly step: NormalizedAgyStep; readonly lastStepIndex: number }
   | {
@@ -118,9 +143,23 @@ function isStepPending(step: NormalizedAgyStep): boolean {
   return typeof step.status === 'string' && IN_PROGRESS_STATUSES.has(step.status.toUpperCase())
 }
 
+function extractTextBlocks(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      const text = (block as { text?: unknown }).text
+      if (typeof text === 'string' && text.length > 0) parts.push(text)
+    }
+  }
+  return parts.join('\n').trim()
+}
+
 /** Determine the highest step_index already present in DSH session's `:agy-ext:` events. */
 function existingExtStepInfo(session: Session) {
   const seenIds = new Set<string>()
+  const nativeAssistantTexts = new Set<string>()
+  let lastNativeUserText: string | undefined
   let maxStepIndex = -1
   let maxTurn = 0
   let turnOpen = false
@@ -131,7 +170,13 @@ function existingExtStepInfo(session: Session) {
     const raw = ev as {
       type?: string
       seq?: number
-      data?: { turn?: unknown; id?: unknown; message?: { id?: unknown } }
+      data?: {
+        turn?: unknown
+        id?: unknown
+        source?: { kind?: unknown }
+        content?: unknown
+        message?: { id?: unknown; content?: unknown }
+      }
     }
     if (raw?.type === 'turn/start') {
       const t = Number(raw.data?.turn ?? 0)
@@ -148,10 +193,16 @@ function existingExtStepInfo(session: Session) {
         const n = Number(m[1])
         if (Number.isInteger(n) && n > maxStepIndex) maxStepIndex = n
       }
+    } else if (raw?.type === 'assistant/message') {
+      const text = extractTextBlocks(raw.data?.message?.content)
+      if (text.length > 0) nativeAssistantTexts.add(text)
+    } else if (raw?.type === 'user/message' && raw.data?.source?.kind === 'user') {
+      const text = extractTextBlocks(raw.data?.content)
+      if (text.length > 0) lastNativeUserText = text
     }
   }
   turnOpen = lastTurnStartSeq >= 0 && lastTurnEndSeq < lastTurnStartSeq
-  return { seenIds, maxStepIndex, maxTurn, turnOpen }
+  return { seenIds, nativeAssistantTexts, lastNativeUserText, maxStepIndex, maxTurn, turnOpen }
 }
 
 function buildCheckpointNoticeText(stepObj: NormalizedAgyStep): string {
@@ -693,8 +744,37 @@ export class AntigravityMainTranscriptSync {
           if (!seg.settled) {
             break
           }
+          const userSteps = seg.steps.filter((st) => st.type === 'USER_INPUT')
+          const hasDshPrompt = userSteps.some((st) => isDshOriginatedUserInput(st.content))
+          const donePlannerSteps = seg.steps.filter(
+            (st) => st.type === 'PLANNER_RESPONSE' && String(st.status ?? 'DONE').toUpperCase() === 'DONE',
+          )
+          let finalAssistantText = ''
+          for (let idx = donePlannerSteps.length - 1; idx >= 0; idx -= 1) {
+            const candidate = bounded(donePlannerSteps[idx]!.content, MAX_TEXT_CHARS).trim()
+            if (candidate.length > 0) {
+              finalAssistantText = candidate
+              break
+            }
+          }
+          const assistantAlreadyInDsh =
+            finalAssistantText.length > 0 && existing.nativeAssistantTexts.has(finalAssistantText)
+          const bareDshDuplicate =
+            !hasDshPrompt &&
+            userSteps.length > 0 &&
+            existing.lastNativeUserText !== undefined &&
+            assistantAlreadyInDsh &&
+            unwrapAgyUserRequest(userSteps[0]!.content).trim() === existing.lastNativeUserText
+          if ((hasDshPrompt && (donePlannerSteps.length === 0 || assistantAlreadyInDsh)) || bareDshDuplicate) {
+            advancedWatermark = Math.max(advancedWatermark, seg.lastStepIndex)
+            continue
+          }
+
           const hasUnprojected = seg.steps.some((st) => {
-            if (st.type === 'USER_INPUT') return !existing.seenIds.has(`${dshSessionId}:agy-ext:user:s${st.stepIndex}`)
+            if (st.type === 'USER_INPUT') {
+              if (hasDshPrompt || isDshOriginatedUserInput(st.content)) return false
+              return !existing.seenIds.has(`${dshSessionId}:agy-ext:user:s${st.stepIndex}`)
+            }
             if (st.type === 'PLANNER_RESPONSE' && String(st.status ?? 'DONE').toUpperCase() === 'DONE')
               return !existing.seenIds.has(`${dshSessionId}:agy-ext:asst:s${st.stepIndex}`)
             return false
@@ -713,9 +793,10 @@ export class AntigravityMainTranscriptSync {
           try {
             for (const st of seg.steps) {
               if (st.type === 'USER_INPUT') {
+                if (hasDshPrompt || isDshOriginatedUserInput(st.content)) continue
                 const msgId = `${dshSessionId}:agy-ext:user:s${st.stepIndex}`
                 if (!existing.seenIds.has(msgId)) {
-                  const text = bounded(st.content || ' ', MAX_TEXT_CHARS)
+                  const text = bounded(unwrapAgyUserRequest(st.content) || ' ', MAX_TEXT_CHARS)
                   session.append(
                     'user/message',
                     {

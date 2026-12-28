@@ -8,6 +8,14 @@ export const antigravityCompatibility = {
   probeModelConfigOptions: true,
 } as const
 
+/** Observed ACP handshake name of the official Antigravity ACP Server. */
+export const ANTIGRAVITY_ACP_AGENT_NAME = 'Antigravity ACP Server'
+
+/** True when the live ACP handshake identifies the Antigravity ACP Server. */
+export function isAntigravityPeer(agentName: string | undefined): boolean {
+  return agentName === ANTIGRAVITY_ACP_AGENT_NAME
+}
+
 /** Match only the observed Antigravity interaction transport signature; this is not permission authority. */
 export function isAntigravityInteractionCall(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false

@@ -1,7 +1,7 @@
 /** Immutable Agent differences. Shared connection, lifecycle and permission
  * owners consume these narrow facts; these modules never own a second client. */
 import type { AcpAgentId, AcpStubAgentConfig } from '../contract/agent-config.ts'
-import { antigravityCompatibility } from './antigravity.ts'
+import { antigravityCompatibility, isAntigravityPeer } from './antigravity.ts'
 import { claudeCompatibility } from './claude.ts'
 import { isCodeBuddyPeer, codebuddySessionOptions } from './codebuddy.ts'
 import { isAnonymousCodeBuddyLaunch } from '../contract/codebuddy-profile.ts'
@@ -37,7 +37,20 @@ export function modelProbeOptions(
 
 /** These are observed protocol identities, not catalog names or profile ids. */
 export function hasModelSpecificConfiguration(agentName: string | undefined): boolean {
-  return isCodeBuddyPeer(agentName) || qwenHasModelSpecificConfiguration(agentName)
+  return isCodeBuddyPeer(agentName) || qwenHasModelSpecificConfiguration(agentName) || isAntigravityPeer(agentName)
+}
+
+type SwitchableAgentKind = 'codebuddy' | 'opencode' | 'antigravity'
+
+function switchableAgentKind(
+  agentName: string | undefined,
+  profile?: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
+): SwitchableAgentKind | undefined {
+  if (agentName === undefined) return isAnonymousCodeBuddyLaunch(profile) ? 'codebuddy' : undefined
+  if (isCodeBuddyPeer(agentName)) return 'codebuddy'
+  if (agentName === 'OpenCode') return 'opencode'
+  if (isAntigravityPeer(agentName)) return 'antigravity'
+  return undefined
 }
 
 /** Peers verified to report their selected model on both session creation and restoration. */
@@ -45,22 +58,17 @@ export function supportsAgentManagedModels(
   agentName: string | undefined,
   profile?: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
 ): boolean {
-  return agentName === undefined
-    ? isAnonymousCodeBuddyLaunch(profile)
-    : isCodeBuddyPeer(agentName) || agentName === 'OpenCode'
+  return switchableAgentKind(agentName, profile) !== undefined
 }
 
-/** An anonymous CodeBuddy handshake can become named across versions; it cannot become OpenCode. */
+/** An anonymous CodeBuddy handshake can become named across versions; it cannot become another peer kind. */
 export function sameSwitchableAgent(
   saved: string | undefined,
   live: string | undefined,
   profile: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
 ): boolean {
-  return (
-    supportsAgentManagedModels(saved, profile) &&
-    supportsAgentManagedModels(live, profile) &&
-    (saved === 'OpenCode') === (live === 'OpenCode')
-  )
+  const savedKind = switchableAgentKind(saved, profile)
+  return savedKind !== undefined && savedKind === switchableAgentKind(live, profile)
 }
 
 export function sessionCompatibilityOptions(

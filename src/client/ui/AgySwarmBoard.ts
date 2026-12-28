@@ -1,5 +1,6 @@
 import { createElement as h, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AcpSwarmBoardMessageView, AcpSwarmMemberState, AcpSwarmMemberView } from '../../contract/swarm.ts'
 import {
@@ -15,6 +16,25 @@ export const SWARM_TAB_ID = '@zaimokuza/dsh-acp-adapter/swarm-board'
 export const SWARM_TAB_KIND = 'agy-swarm-board'
 
 const STICK_BOTTOM_THRESHOLD_PX = 40
+
+const EMPTY_MOUNTED_SESSION: ObservableSnapshot<string | undefined> = {
+  getSnapshot: () => undefined,
+  subscribe: () => () => {},
+}
+
+/**
+ * Follow the currently active foreground DSH session when the right sidebar is
+ * shared across a workspace layout group, falling back to the tab's source
+ * `sessionId` when no mounted session source is provided.
+ */
+function useActiveSwarmSessionId(
+  fallbackSessionId: string,
+  mountedSession?: ObservableSnapshot<string | undefined>,
+): string {
+  const source = mountedSession ?? EMPTY_MOUNTED_SESSION
+  const mounted = useSyncExternalStore(source.subscribe, source.getSnapshot)
+  return mounted ?? fallbackSessionId
+}
 
 function memberDotClass(state: AcpSwarmMemberState): string {
   switch (state) {
@@ -66,11 +86,18 @@ function isNavigableWorker(member: AcpSwarmMemberView | undefined): member is Ac
 export type AgySwarmBoardTitleProps = PropsRuntime<'sidebar.right.pane.tab.title'> &
   PropsLocale<'acpActivity'> & {
     readonly swarmHub: SwarmSessionHub
+    readonly mountedSession?: ObservableSnapshot<string | undefined>
   }
 
 /** Live right-sidebar tab chip title for the AGY swarm board. */
-export function AgySwarmBoardTitle({ sessionId, t, swarmHub }: AgySwarmBoardTitleProps): ReactNode {
-  const store = useMemo(() => swarmHub.store(sessionId), [swarmHub, sessionId])
+export function AgySwarmBoardTitle({
+  sessionId,
+  t,
+  swarmHub,
+  mountedSession,
+}: AgySwarmBoardTitleProps): ReactNode {
+  const activeSessionId = useActiveSwarmSessionId(sessionId, mountedSession)
+  const store = useMemo(() => swarmHub.store(activeSessionId), [swarmHub, activeSessionId])
   const { snapshot } = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const working = hasWorkingSwarmMember(snapshot)
   const label = snapshot?.title?.trim() || t('swarmBoardTitle')
@@ -91,6 +118,7 @@ export function AgySwarmBoardTitle({ sessionId, t, swarmHub }: AgySwarmBoardTitl
 export type AgySwarmBoardProps = PropsRuntime<'sidebar.right.pane.tab'> &
   PropsLocale<'acpActivity'> & {
     readonly swarmHub: SwarmSessionHub
+    readonly mountedSession?: ObservableSnapshot<string | undefined>
     readonly onOpenMember: (parentSessionId: string, childSessionId: string) => void
   }
 
@@ -100,10 +128,12 @@ export function AgySwarmBoard({
   useTabInfo,
   t,
   swarmHub,
+  mountedSession,
   onOpenMember,
 }: AgySwarmBoardProps): ReactNode {
   const tabInfo = useTabInfo()
-  const store = useMemo(() => swarmHub.store(sessionId), [swarmHub, sessionId])
+  const activeSessionId = useActiveSwarmSessionId(sessionId, mountedSession)
+  const store = useMemo(() => swarmHub.store(activeSessionId), [swarmHub, activeSessionId])
   const { snapshot, status } = useSyncExternalStore(store.subscribe, store.getSnapshot)
 
   const [filterAgent, setFilterAgent] = useState<string | null>(null)
@@ -120,16 +150,16 @@ export function AgySwarmBoard({
     atBottomRef.current = true
     initializedRef.current = false
     lastSeqRef.current = 0
-  }, [sessionId])
+  }, [activeSessionId])
 
   // Bind tab refresh shortcut to trigger a snapshot refresh.
   useEffect(() => {
     return tabInfo.tab.actions.bindCommands({
       refresh: () => {
-        void swarmHub.refresh(sessionId)
+        void swarmHub.refresh(activeSessionId)
       },
     })
-  }, [tabInfo.tab.actions, swarmHub, sessionId])
+  }, [tabInfo.tab.actions, swarmHub, activeSessionId])
 
   const orderedMembers = useMemo(
     () => (snapshot === null ? [] : orderSwarmMembers(snapshot.members)),
@@ -200,9 +230,9 @@ export function AgySwarmBoard({
   const openWorker = useCallback(
     (member: AcpSwarmMemberView) => {
       if (!isNavigableWorker(member)) return
-      onOpenMember(member.parentDshSessionId ?? sessionId, member.dshSessionId)
+      onOpenMember(member.parentDshSessionId ?? activeSessionId, member.dshSessionId)
     },
-    [onOpenMember, sessionId],
+    [onOpenMember, activeSessionId],
   )
 
   const toggleFilter = useCallback((name: string) => {

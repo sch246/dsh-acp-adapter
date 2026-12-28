@@ -38,7 +38,11 @@ import type {
   LiveDiagnosticTool,
 } from '../../contract/live-diagnostic-trace.ts'
 import { performance } from 'node:perf_hooks'
-import { normalizeAntigravityPresentation, resolveAntigravityNativeTool } from './antigravity.ts'
+import {
+  extractAntigravityMcpCall,
+  normalizeAntigravityPresentation,
+  resolveAntigravityNativeTool,
+} from './antigravity.ts'
 import { createTeamToolContext } from '../teams/tool-context.ts'
 import { DEFERRED_WAIT_TEXT, DeferredWaitReceipts } from './deferred-wait-receipts.ts'
 import { redactSecretText } from '../../contract/redaction.ts'
@@ -590,6 +594,7 @@ export async function createDshToolBridge(
   const names = definitions
   const scopedInstructions = bridgeInstructions(names)
   const presented = new Map<string, string>()
+  const unwrappedMcpCalls = new Set<string>()
   const identityOf = (call: acp.ToolCallUpdate): { tool?: string; source?: AcpPermissionCheck['identitySource'] } => {
     if (wireProfile === 'antigravity') return antigravityToolIdentity(call, serverName)
     const meta = call._meta?.claudeCode as { toolName?: unknown } | undefined
@@ -1394,6 +1399,7 @@ export async function createDshToolBridge(
       if (liveDiagnosticTraceEnabled()) leasePromptOrdinal++
       adapterPromptOrdinal = promptOrdinal
       presented.clear()
+      unwrappedMcpCalls.clear()
       deferredWaitReceipts.clear()
       identifiedWaitCalls.clear()
       waitCallsWithOtherContent.clear()
@@ -1428,6 +1434,7 @@ export async function createDshToolBridge(
       onSuccessfulToolResult = undefined
       adapterPromptOrdinal = undefined
       presented.clear()
+      unwrappedMcpCalls.clear()
     },
     async drainPrompt() {
       const pending = [...drainingPrompts]
@@ -1572,13 +1579,22 @@ export async function createDshToolBridge(
         }
         if (waitCallsWithOtherContent.has(call.toolCallId)) deferredWaitReceipts.revoke(call.toolCallId)
       }
+      const antigravityMcpCall = wireProfile === 'antigravity' ? extractAntigravityMcpCall(call.rawInput) : undefined
       let name = definition?.name ?? (wrapperCall ? undefined : presented.get(call.toolCallId))
       if (name === undefined && wireProfile === 'antigravity') {
-        const tool = antigravityPresentationTool(call, serverName)
-        name = (tool !== undefined && names.has(tool) ? tool : undefined) ?? resolveAntigravityNativeTool(call)
+        const tool =
+          antigravityPresentationTool(call, serverName) ??
+          (antigravityMcpCall !== undefined && antigravityMcpCall.serverName === serverName
+            ? antigravityMcpCall.toolName
+            : undefined)
+        name =
+          (tool !== undefined && names.has(tool) ? tool : undefined) ??
+          antigravityMcpCall?.toolName ??
+          resolveAntigravityNativeTool(call)
       }
       if (name === undefined) return call
       presented.set(call.toolCallId, name)
+      if (antigravityMcpCall !== undefined) unwrappedMcpCalls.add(call.toolCallId)
       const presentTeam = (result: acp.ToolCallUpdate): acp.ToolCallUpdate =>
         teamContext !== undefined &&
         definition !== undefined &&
@@ -1607,11 +1623,26 @@ export async function createDshToolBridge(
       }
 
       const { rawInput, rawOutput, content, title } = normalizeAntigravityPresentation(
-        call.rawInput,
+        antigravityMcpCall !== undefined ? antigravityMcpCall.arguments : call.rawInput,
         call.rawOutput,
         call.content,
         name,
       )
+      const isUnwrappedMcp = antigravityMcpCall !== undefined || unwrappedMcpCalls.has(call.toolCallId)
+      const normalizedKind =
+        name === 'bash' || name === 'pwsh' || name.startsWith('terminal_')
+          ? ('execute' as const)
+          : name === 'read' || name === 'read_image'
+            ? ('read' as const)
+            : name === 'edit' || name === 'write' || name === 'str_replace_editor'
+              ? ('edit' as const)
+              : name === 'glob' || name === 'grep'
+                ? ('search' as const)
+                : name === 'web_fetch' || name === 'web_search'
+                  ? ('fetch' as const)
+                  : isUnwrappedMcp && call.kind === 'execute'
+                    ? ('other' as const)
+                    : undefined
 
       // Same tool title as the native host. Transport capability names stay out of the conversation row.
       return presentTeam({
@@ -1621,11 +1652,7 @@ export async function createDshToolBridge(
         ...(content !== undefined ? { content } : {}),
         title: typeof title === 'string' && title.trim() ? title : name,
         name,
-        ...(name === 'bash' || name === 'pwsh' || name.startsWith('terminal_') ? { kind: 'execute' as const } : {}),
-        ...(name === 'read' || name === 'read_image' ? { kind: 'read' as const } : {}),
-        ...(name === 'edit' || name === 'write' || name === 'str_replace_editor' ? { kind: 'edit' as const } : {}),
-        ...(name === 'glob' || name === 'grep' ? { kind: 'search' as const } : {}),
-        ...(name === 'web_fetch' || name === 'web_search' ? { kind: 'fetch' as const } : {}),
+        ...(normalizedKind === undefined ? {} : { kind: normalizedKind }),
       })
     },
     toolControlOutcome(toolCallId) {
@@ -1676,6 +1703,7 @@ export async function createDshToolBridge(
         }
         directory.endPrompt()
         presented.clear()
+        unwrappedMcpCalls.clear()
         // Revoke execution and stop admission immediately, but keep admitted
         // HTTP responses alive until their handlers have delivered settlement.
         // Destroying sockets first loses the cancellation/result tail even

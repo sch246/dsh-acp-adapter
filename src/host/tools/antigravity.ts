@@ -8,10 +8,37 @@ function toPlainRecord(value: unknown): Record<string, unknown> | undefined {
 
 export type AntigravityNativeToolName = 'bash' | 'read' | 'edit' | 'ask_question'
 
+export interface AntigravityMcpCall {
+  readonly serverName: string
+  readonly toolName: string
+  readonly arguments: Record<string, unknown>
+}
+
+/**
+ * Extract Antigravity's deferred MCP wrapper payload (`call_mcp_tool`),
+ * used when the MCP catalog is loaded on demand with PascalCase fields.
+ * For presentation only — never permission authority.
+ */
+export function extractAntigravityMcpCall(rawInput: unknown): AntigravityMcpCall | undefined {
+  const input = toPlainRecord(rawInput)
+  if (input === undefined) return undefined
+  const serverName =
+    typeof input.ServerName === 'string' && input.ServerName.trim().length > 0 ? input.ServerName.trim() : undefined
+  const toolName =
+    typeof input.ToolName === 'string' && input.ToolName.trim().length > 0 ? input.ToolName.trim() : undefined
+  if (serverName === undefined || toolName === undefined) return undefined
+  const args = input.Arguments === undefined ? {} : toPlainRecord(input.Arguments)
+  if (args === undefined) return undefined
+  return { serverName, toolName, arguments: args }
+}
+
 export function resolveAntigravityNativeTool(
   call: Pick<acp.ToolCallUpdate, 'kind' | 'name' | 'title' | 'rawInput'>,
 ): AntigravityNativeToolName | undefined {
   const input = toPlainRecord(call.rawInput)
+  // Deferred MCP calls arrive via `call_mcp_tool` (often with `kind: 'execute'`).
+  // Never misclassify them as native shell or file tools.
+  if (call.name === 'call_mcp_tool' || extractAntigravityMcpCall(call.rawInput) !== undefined) return undefined
   // Exact displayed names win before any presentation-only inference. In
   // particular, an edit named explicitly by Antigravity stays an edit even if
   // its payload happens to include fields used by another presentation hint.
