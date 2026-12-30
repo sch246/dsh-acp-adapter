@@ -20,6 +20,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AcpAgentConfig } from '../../domain/session/agent-config.ts'
+import type { AcpRuntimeLifecycleConfig } from './config.ts'
 import type { AcpLogFields } from '../../domain/observability/logging.ts'
 import type { SessionLike } from '../../domain/session/current-step-admission.ts'
 import type { ExternalDelegationObservation } from '../../domain/subagent/external-delegation.ts'
@@ -225,6 +226,7 @@ export interface AcpProfileAdapterFace extends LlmAdapter {
   ): Promise<boolean>
   reclaimAntigravityUuids(uuids: readonly string[]): Promise<string[]>
   configureApprovalReview(enabled: boolean, devinModel: string): void
+  configureRuntimeLifecycle?(config: AcpRuntimeLifecycleConfig): void
   disposeSession(session: { readonly id: string; readonly identity?: object }): Promise<void>
   close(): Promise<void>
 }
@@ -281,6 +283,7 @@ export interface AcpSwappableHostDeps {
   readonly getSessions: () => unknown
   readonly getAntigravityWatchers: (profileId: string) => AcpShellAntigravityWatchers
   readonly readReviewConfig: () => { readonly enabled: boolean; readonly devinModel: string }
+  readonly readRuntimeLifecycleConfig?: () => AcpRuntimeLifecycleConfig
   readonly listActiveProfileIds: () => readonly string[]
 }
 
@@ -296,6 +299,7 @@ export interface AcpSwappableGeneration {
   activateAll(profileIds: readonly string[]): void
   retireProfile(profileId: string): Promise<void>
   configureApprovalReview(enabled: boolean, devinModel: string): void
+  configureRuntimeLifecycle?(config: AcpRuntimeLifecycleConfig): void
   dispose(): Promise<void>
 }
 

@@ -123,7 +123,7 @@ export function recoveryViewWithLocalStatus(
 
 export { acpSettingsSchema } from './config.ts'
 export type { AcpSettings, AcpSettingsSchema } from './config.ts'
-import type { Config } from './config.ts'
+import { DEFAULT_IDLE_TIMEOUT_MINUTES, DEFAULT_MAX_LIVE_RUNTIMES, type Config } from './config.ts'
 
 async function flushClosedParent(
   store: { get(id: string): Session | undefined; flush(session: Session): Promise<boolean> },
@@ -596,6 +596,10 @@ export async function installInstalledProfileRegistry(
       readReviewConfig: () => ({
         enabled: config.aiApproval.get(),
         devinModel: config.devinReviewModel.get(),
+      }),
+      readRuntimeLifecycleConfig: () => ({
+        idleTimeoutMinutes: config.idleTimeoutMinutes?.get() ?? DEFAULT_IDLE_TIMEOUT_MINUTES,
+        maxLiveRuntimes: config.maxLiveRuntimes?.get() ?? DEFAULT_MAX_LIVE_RUNTIMES,
       }),
       listActiveProfileIds: () => [...registrations.keys()],
     },
@@ -1494,6 +1498,10 @@ export async function installInstalledProfileRegistry(
     const reviewEnabled = config.aiApproval.get()
     const devinModel = config.devinReviewModel.get()
     microGen.configureApprovalReview(reviewEnabled, devinModel)
+    microGen.configureRuntimeLifecycle({
+      idleTimeoutMinutes: config.idleTimeoutMinutes?.get() ?? DEFAULT_IDLE_TIMEOUT_MINUTES,
+      maxLiveRuntimes: config.maxLiveRuntimes?.get() ?? DEFAULT_MAX_LIVE_RUNTIMES,
+    })
   }
   try {
     refreshConfig(true)

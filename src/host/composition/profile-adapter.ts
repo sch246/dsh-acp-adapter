@@ -62,8 +62,14 @@ import {
   acpLaunchEnvironment,
   acpLaunchFingerprint,
   acpLaunchFingerprintsCompatible,
+  effectiveLaunchEnvHash,
   profileLaunchIdentityHash,
 } from '../../domain/session/launch-fingerprint.ts'
+import {
+  DEFAULT_IDLE_TIMEOUT_MINUTES,
+  DEFAULT_MAX_LIVE_RUNTIMES,
+  type AcpRuntimeLifecycleConfig,
+} from './config.ts'
 import { prepareAgentLaunch } from './agent-launch.ts'
 import { isAgyPreToolUseCandidate } from '../../runtime/process/agy-pre-tool-use.ts'
 import { agyPreToolPolicy } from './agy-pre-tool-policy.ts'
@@ -371,6 +377,7 @@ function snapshotProfile(profile: AcpStubAgentConfig | undefined): AcpStubAgentC
 
 interface ProfileGeneration {
   readonly id: string
+  readonly envHash: string
   readonly config: AcpStubAgentConfig
   readonly probe: {
     listModels(provider: string): Promise<readonly LlmModelInfo[]>
@@ -551,6 +558,17 @@ export class AcpProfileAdapter extends LlmAdapter {
   private readonly terminalOutcomes = new WeakMap<AcpProfileRuntime, HostTerminalOutcomes>()
   private readonly runtimeOwners = new WeakMap<AcpProfileRuntime, object>()
   private readonly runtimeBindings = new WeakMap<AcpProfileRuntime, AcpBindingData>()
+  private readonly runtimeEnvHashes = new WeakMap<AcpProfileRuntime, string>()
+  private readonly runtimeLastActivityAt = new WeakMap<AcpProfileRuntime, number>()
+  private readonly activeStreamSessions = new Map<string, number>()
+  private runtimeLifecycle: AcpRuntimeLifecycleConfig = {
+    idleTimeoutMinutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
+    maxLiveRuntimes: DEFAULT_MAX_LIVE_RUNTIMES,
+  }
+  private idleSweepTimer: ReturnType<typeof setInterval> | undefined
+  private idleSweepIntervalMs: number | undefined
+  private sweepingIdleRuntimes = false
+  private pendingIdleSweepAgain = false
   private readonly nextGenerations = new Map<string, number>()
   private readonly admittedToolSchemas = new Map<string, readonly ToolSchema[] | undefined>()
   private readonly admittedToolSchemaOwners = new Map<string, object>()
@@ -774,7 +792,261 @@ export class AcpProfileAdapter extends LlmAdapter {
 
   /** Wake a live Antigravity parent runtime in this generation when a child settles. */
   notifyAntigravityBackgroundActivity(parentDshSessionId: string): void {
-    this.runtimeForSession(parentDshSessionId)?.notifyAgyBackgroundActivity?.()
+    const rt = this.runtimeForSession(parentDshSessionId)
+    if (rt !== undefined) {
+      this.touchRuntime(rt)
+      rt.notifyAgyBackgroundActivity?.()
+    }
+  }
+
+  /** Hot-update idle sleep and optional live-runtime cap without interrupting active sessions. */
+  configureRuntimeLifecycle(config: AcpRuntimeLifecycleConfig): void {
+    const idleTimeoutMinutes =
+      typeof config.idleTimeoutMinutes === 'number' && Number.isFinite(config.idleTimeoutMinutes) && config.idleTimeoutMinutes >= 0
+        ? config.idleTimeoutMinutes
+        : DEFAULT_IDLE_TIMEOUT_MINUTES
+    const maxLiveRuntimes =
+      typeof config.maxLiveRuntimes === 'number' && Number.isInteger(config.maxLiveRuntimes) && config.maxLiveRuntimes >= 0
+        ? config.maxLiveRuntimes
+        : DEFAULT_MAX_LIVE_RUNTIMES
+    this.runtimeLifecycle = { idleTimeoutMinutes, maxLiveRuntimes }
+    this.syncIdleSweepTimer()
+    if (this.closing === undefined && this.runtimes.size > 0) {
+      void this.sweepIdleRuntimes().catch(() => undefined)
+    }
+  }
+
+  /**
+   * Sweep idle runtimes that exceeded `idleTimeoutMinutes` and (when configured)
+   * enforce `maxLiveRuntimes` by evicting the least-recently-used idle runtimes.
+   * Never interrupts busy, streaming, subagent-waiting, or mid-settlement sessions.
+   */
+  async sweepIdleRuntimes(now = Date.now(), protectedSessionId?: string): Promise<number> {
+    if (this.closing !== undefined) return 0
+    if (this.sweepingIdleRuntimes) {
+      this.pendingIdleSweepAgain = true
+      return 0
+    }
+    this.sweepingIdleRuntimes = true
+    let evicted = 0
+    try {
+      let currentNow = now
+      let currentProtected = protectedSessionId
+      do {
+        this.pendingIdleSweepAgain = false
+        const idleTimeoutMs = this.runtimeLifecycle.idleTimeoutMinutes * 60_000
+        if (idleTimeoutMs > 0) {
+          const expired: Array<{ readonly key: string; readonly sessionId: string; readonly runtime: AcpProfileRuntime }> = []
+          for (const [key, runtime] of this.runtimes.entries()) {
+            const sessionId = key.slice(0, key.lastIndexOf(':'))
+            if (sessionId === currentProtected) continue
+            const lastActivityAt = this.runtimeLastActivityAt.get(runtime) ?? currentNow
+            if (currentNow - lastActivityAt < idleTimeoutMs) continue
+            if (!this.isRuntimeEvictable(sessionId, runtime)) continue
+            expired.push({ key, sessionId, runtime })
+          }
+          for (const entry of expired) {
+            if (this.closing !== undefined) break
+            if (this.runtimes.get(entry.key) !== entry.runtime) continue
+            if (!this.isRuntimeEvictable(entry.sessionId, entry.runtime)) continue
+            await this.releaseRuntime(entry.key, entry.runtime)
+            evicted += 1
+            this.log?.(
+              `dsh-acp: closed idle runtime for session ${entry.sessionId} after ${this.runtimeLifecycle.idleTimeoutMinutes}m idle; next turn will resume seamlessly`,
+              {
+                dshSessionId: entry.sessionId,
+                acpProvider: `acp-${this.profileId}`,
+                operation: 'idle-evict',
+                result: 'ok',
+              },
+            )
+          }
+        }
+
+        const maxLive = this.runtimeLifecycle.maxLiveRuntimes
+        if (maxLive > 0 && this.runtimes.size > maxLive && this.closing === undefined) {
+          const candidates: Array<{
+            readonly key: string
+            readonly sessionId: string
+            readonly runtime: AcpProfileRuntime
+            readonly lastActivityAt: number
+          }> = []
+          for (const [key, runtime] of this.runtimes.entries()) {
+            const sessionId = key.slice(0, key.lastIndexOf(':'))
+            if (sessionId === currentProtected) continue
+            if (!this.isRuntimeEvictable(sessionId, runtime)) continue
+            candidates.push({
+              key,
+              sessionId,
+              runtime,
+              lastActivityAt: this.runtimeLastActivityAt.get(runtime) ?? 0,
+            })
+          }
+          candidates.sort((left, right) => left.lastActivityAt - right.lastActivityAt)
+          for (const entry of candidates) {
+            if (this.closing !== undefined || this.runtimes.size <= maxLive) break
+            if (this.runtimes.get(entry.key) !== entry.runtime) continue
+            if (!this.isRuntimeEvictable(entry.sessionId, entry.runtime)) continue
+            await this.releaseRuntime(entry.key, entry.runtime)
+            evicted += 1
+            this.log?.(
+              `dsh-acp: evicted LRU idle runtime for session ${entry.sessionId} (maxLiveRuntimes=${maxLive}); next turn will resume seamlessly`,
+              {
+                dshSessionId: entry.sessionId,
+                acpProvider: `acp-${this.profileId}`,
+                operation: 'lru-evict',
+                result: 'ok',
+              },
+            )
+          }
+        }
+        currentNow = Date.now()
+        currentProtected = undefined
+      } while (this.pendingIdleSweepAgain && this.closing === undefined)
+      return evicted
+    } finally {
+      this.pendingIdleSweepAgain = false
+      this.sweepingIdleRuntimes = false
+      this.syncIdleSweepTimer()
+    }
+  }
+
+  private touchRuntime(runtime: AcpProfileRuntime): void {
+    this.runtimeLastActivityAt.set(runtime, Date.now())
+  }
+
+  private enterActiveStream(sessionId: string): () => void {
+    this.activeStreamSessions.set(sessionId, (this.activeStreamSessions.get(sessionId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (this.activeStreamSessions.get(sessionId) ?? 1) - 1
+      if (next <= 0) this.activeStreamSessions.delete(sessionId)
+      else this.activeStreamSessions.set(sessionId, next)
+    }
+  }
+
+  private setRuntime(key: string, runtime: AcpProfileRuntime): void {
+    this.runtimes.set(key, runtime)
+    this.syncIdleSweepTimer()
+    const maxLive = this.runtimeLifecycle.maxLiveRuntimes
+    if (maxLive > 0 && this.runtimes.size > maxLive && this.closing === undefined) {
+      const sessionId = key.slice(0, key.lastIndexOf(':'))
+      void this.sweepIdleRuntimes(Date.now(), sessionId).catch(() => undefined)
+    }
+  }
+
+  private isRuntimeCleanForRecycle(runtime: AcpProfileRuntime): boolean {
+    return (
+      runtime.isBusy !== true &&
+      runtime.agyExecutionPhase !== 'active' &&
+      runtime.agyExecutionPhase !== 'waiting_subagents' &&
+      runtime.isWaitingSubagents !== true &&
+      runtime.pendingAgentTurnFailure === undefined &&
+      runtime.cancelledSessionRefreshPending !== true &&
+      runtime.hostSettlementPending !== true &&
+      runtime.hasPendingHostCalls?.() !== true &&
+      runtime.hasUncommittedHostFeedback?.() !== true &&
+      runtime.hasRetainedHostFeedback?.() !== true
+    )
+  }
+
+  private isRuntimeEvictable(sessionId: string, runtime: AcpProfileRuntime): boolean {
+    if (this.closing !== undefined) return false
+    if (!this.isRuntimeCleanForRecycle(runtime)) return false
+    if ((this.activeStreamSessions.get(sessionId) ?? 0) > 0) return false
+    if (this.handoffs.has(sessionId)) return false
+    if (this.continuity.settlements.status(sessionId) !== undefined) return false
+    if ([...this.pendingRecoveries].some((operation) => operation.sessionId === sessionId)) return false
+    if ((this.sessionOperationControllers.get(sessionId)?.size ?? 0) > 0) return false
+    // Never drop an in-memory-only runtime that has an active remote session without a durable binding to resume.
+    if (runtime.acpSessionId !== undefined && !this.runtimeBindings.has(runtime)) return false
+    return true
+  }
+
+  private async recycleRuntimeIfEnvChanged(
+    runtimeKey: string,
+    sessionId: string,
+    runtime: AcpProfileRuntime,
+    desiredEnvHash: string,
+  ): Promise<boolean> {
+    const spawnedEnvHash = this.runtimeEnvHashes.get(runtime)
+    if (spawnedEnvHash === undefined || spawnedEnvHash === desiredEnvHash) return false
+    if (!this.isRuntimeCleanForRecycle(runtime)) return false
+    await this.releaseRuntime(runtimeKey, runtime)
+    this.log?.(
+      `dsh-acp: recycled idle runtime for session ${sessionId} after effective env change; resuming seamlessly`,
+      {
+        dshSessionId: sessionId,
+        acpProvider: `acp-${this.profileId}`,
+        operation: 'env-recycle',
+        result: 'ok',
+      },
+    )
+    return true
+  }
+
+  private async enforceMaxLiveRuntimesBeforeCreate(protectedSessionId: string): Promise<void> {
+    const maxLive = this.runtimeLifecycle.maxLiveRuntimes
+    if (maxLive <= 0 || this.runtimes.size < maxLive || this.closing !== undefined) return
+    const candidates: Array<{
+      readonly key: string
+      readonly sessionId: string
+      readonly runtime: AcpProfileRuntime
+      readonly lastActivityAt: number
+    }> = []
+    for (const [key, runtime] of this.runtimes.entries()) {
+      const sessionId = key.slice(0, key.lastIndexOf(':'))
+      if (sessionId === protectedSessionId) continue
+      if (!this.isRuntimeEvictable(sessionId, runtime)) continue
+      candidates.push({
+        key,
+        sessionId,
+        runtime,
+        lastActivityAt: this.runtimeLastActivityAt.get(runtime) ?? 0,
+      })
+    }
+    candidates.sort((left, right) => left.lastActivityAt - right.lastActivityAt)
+    for (const entry of candidates) {
+      if (this.closing !== undefined || this.runtimes.size < maxLive) break
+      if (this.runtimes.get(entry.key) !== entry.runtime) continue
+      if (!this.isRuntimeEvictable(entry.sessionId, entry.runtime)) continue
+      await this.releaseRuntime(entry.key, entry.runtime)
+      this.log?.(
+        `dsh-acp: evicted LRU idle runtime for session ${entry.sessionId} to make room (maxLiveRuntimes=${maxLive})`,
+        {
+          dshSessionId: entry.sessionId,
+          acpProvider: `acp-${this.profileId}`,
+          operation: 'lru-evict',
+          result: 'ok',
+        },
+      )
+    }
+  }
+
+  private clearIdleSweepTimer(): void {
+    if (this.idleSweepTimer !== undefined) {
+      clearInterval(this.idleSweepTimer)
+      this.idleSweepTimer = undefined
+      this.idleSweepIntervalMs = undefined
+    }
+  }
+
+  private syncIdleSweepTimer(): void {
+    const idleTimeoutMs = this.runtimeLifecycle.idleTimeoutMinutes * 60_000
+    if (this.closing !== undefined || idleTimeoutMs <= 0 || this.runtimes.size === 0) {
+      this.clearIdleSweepTimer()
+      return
+    }
+    const desiredIntervalMs = Math.min(60_000, Math.max(1_000, Math.floor(idleTimeoutMs / 4)))
+    if (this.idleSweepTimer !== undefined && this.idleSweepIntervalMs === desiredIntervalMs) return
+    this.clearIdleSweepTimer()
+    this.idleSweepIntervalMs = desiredIntervalMs
+    this.idleSweepTimer = setInterval(() => {
+      void this.sweepIdleRuntimes().catch(() => undefined)
+    }, desiredIntervalMs)
+    this.idleSweepTimer.unref?.()
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -879,7 +1151,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     signal.throwIfAborted()
     await this.releaseRuntime(runtimeKey, runtime)
     const next = this.createRuntime(sessionKey, profile, cwd)
-    this.runtimes.set(runtimeKey, next)
+    this.setRuntime(runtimeKey, next)
     this.runtimeOwners.set(next, session.identity ?? session)
     let forkDispatched = false
     let childId: string
@@ -1107,11 +1379,12 @@ export class AcpProfileAdapter extends LlmAdapter {
 
   private generationOf(profile: AcpStubAgentConfig | undefined): ProfileGeneration | undefined {
     if (profile === undefined) return undefined
-    // The runtime key is deliberately secret-free.  Keep the immutable launch
-    // config in the generation value, but only expose a canonical fingerprint
-    // hash in maps/errors so credentials can never become an index or log.
+    // The runtime key is deliberately secret-free. Hard identity stays stable
+    // across non-identity env tuning, while `envHash` refreshes the probe and
+    // triggers graceful idle runtime recycling only when actual merged env changes.
     const id = profileLaunchIdentityHash(this.profileId, profile)
-    if (this.probeGeneration?.id === id) return this.probeGeneration
+    const envHash = effectiveLaunchEnvHash(profile)
+    if (this.probeGeneration?.id === id && this.probeGeneration.envHash === envHash) return this.probeGeneration
     const generation = this.generationOfSnapshot(profile)
     this.probeGeneration = generation
     return generation
@@ -1128,6 +1401,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     if (profile === undefined) return undefined
     return {
       id: profileLaunchIdentityHash(this.profileId, profile),
+      envHash: effectiveLaunchEnvHash(profile),
       config: profile,
       probe: this.probeFactory(profile),
     }
@@ -1577,10 +1851,19 @@ export class AcpProfileAdapter extends LlmAdapter {
         throw unavailable()
       await assertCurrent()
       let runtime = this.runtimeForSession(sessionId)
+      const desiredEnvHash = effectiveLaunchEnvHash(profile)
+      if (runtime !== undefined && this.runtimes.get(runtimeKey) === runtime) {
+        if (await this.recycleRuntimeIfEnvChanged(runtimeKey, sessionId, runtime, desiredEnvHash)) {
+          runtime = undefined
+        }
+      }
       if (runtime === undefined) {
+        await this.enforceMaxLiveRuntimesBeforeCreate(sessionId)
         runtime = this.createRuntime(sessionId, profile, binding.canonicalCwd)
-        this.runtimes.set(runtimeKey, runtime)
+        this.setRuntime(runtimeKey, runtime)
         this.runtimeOwners.set(runtime, owner)
+      } else {
+        this.touchRuntime(runtime)
       }
       if (
         this.runtimes.get(runtimeKey) !== runtime ||
@@ -2314,8 +2597,26 @@ export class AcpProfileAdapter extends LlmAdapter {
         })
       }
       const runtimeCwd = self.canonicalCwd(session?.workingDirectory)
-      let runtime = self.runtimes.get(runtimeKey) ?? self.createRuntime(sessionKey, profile, runtimeCwd)
-      self.runtimes.set(runtimeKey, runtime)
+      const leaveActiveStream = self.enterActiveStream(sessionKey)
+      let runtime: AcpProfileRuntime
+      try {
+        const existingRuntime = self.runtimes.get(runtimeKey)
+        if (existingRuntime !== undefined) {
+          await self.recycleRuntimeIfEnvChanged(runtimeKey, sessionKey, existingRuntime, generation.envHash)
+        }
+        const reused = self.runtimes.get(runtimeKey)
+        if (reused !== undefined) {
+          runtime = reused
+          self.touchRuntime(runtime)
+        } else {
+          await self.enforceMaxLiveRuntimesBeforeCreate(sessionKey)
+          runtime = self.createRuntime(sessionKey, profile, runtimeCwd)
+          self.setRuntime(runtimeKey, runtime)
+        }
+      } catch (error) {
+        leaveActiveStream()
+        throw error
+      }
       if (session !== undefined) self.runtimeOwners.set(runtime, session.identity ?? session)
       let retainHealthyRuntimeAfterNotDispatched = false
       let retainCancelledRuntimeForRefreshRetry = false
@@ -5135,6 +5436,8 @@ export class AcpProfileAdapter extends LlmAdapter {
           )
         throw error
       } finally {
+        self.touchRuntime(runtime)
+        leaveActiveStream()
         reconnectLifetime?.dispose()
         stopWatchingTerminalOutcomes?.()
         stopWatchingAgyPayloadExternalized?.()
@@ -5465,6 +5768,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       assertCurrent()
 
       const generationId = profileLaunchIdentityHash(this.profileId, profile)
+      const desiredEnvHash = effectiveLaunchEnvHash(profile)
       const runtimeKey = `${sessionId}:${generationId}`
       const existingRuntime = this.runtimes.get(runtimeKey)
       let activeRuntime: AcpProfileRuntime | undefined
@@ -5474,12 +5778,14 @@ export class AcpProfileAdapter extends LlmAdapter {
         existingRuntime !== undefined &&
         existingRuntime.isBusy !== true &&
         existingRuntime.cancelledSessionRefreshPending !== true &&
+        this.runtimeEnvHashes.get(existingRuntime) === desiredEnvHash &&
         typeof existingRuntime.forkOntoSelf === 'function'
       ) {
         try {
           const forked = await existingRuntime.forkOntoSelf(checkpoint.checkpointAcpSessionId)
           forkedSessionId = forked.sessionId
           activeRuntime = existingRuntime
+          this.touchRuntime(activeRuntime)
         } catch {
           activeRuntime = undefined
           forkedSessionId = undefined
@@ -5489,8 +5795,9 @@ export class AcpProfileAdapter extends LlmAdapter {
       if (activeRuntime === undefined || forkedSessionId === undefined) {
         await this.closeSessionRuntime(sessionId)
         assertCurrent()
+        await this.enforceMaxLiveRuntimesBeforeCreate(sessionId)
         const freshRuntime = this.createRuntime(sessionId, profile, cwd)
-        this.runtimes.set(runtimeKey, freshRuntime)
+        this.setRuntime(runtimeKey, freshRuntime)
         if (session !== undefined) this.runtimeOwners.set(freshRuntime, session.identity ?? session)
         try {
           if (typeof freshRuntime.fork !== 'function') {
@@ -5975,12 +6282,14 @@ export class AcpProfileAdapter extends LlmAdapter {
     this.assertNoQuarantinedHostCalls(sessionId, true)
     const generation: ProfileGeneration = {
       id: profileLaunchIdentityHash(this.profileId, profile),
+      envHash: effectiveLaunchEnvHash(profile),
       config: profile,
       probe: this.probeFactory(profile),
     }
     const runtimeKey = `${sessionId}:${generation.id}`
+    await this.enforceMaxLiveRuntimesBeforeCreate(sessionId)
     const runtime = this.createRuntime(sessionId, profile, cwd)
-    this.runtimes.set(runtimeKey, runtime)
+    this.setRuntime(runtimeKey, runtime)
     this.runtimeOwners.set(runtime, session.identity ?? session)
     try {
       if (typeof runtime.restore !== 'function') throw new Error('ACP runtime cannot restore the original session')
@@ -5989,6 +6298,8 @@ export class AcpProfileAdapter extends LlmAdapter {
       if (this.runtimes.get(runtimeKey) !== runtime) throw new Error('ACP session was disposed during recovery')
       if (runtime.acpSessionId !== binding.agentSessionId)
         throw new Error('The Agent did not restore the original session ID')
+      this.runtimeBindings.set(runtime, binding)
+      this.touchRuntime(runtime)
       await this.persistRuntimeSnapshot(sessionId, runtime)
       assertCurrent()
       // The user explicitly reviewed the uncertain outcome. Remove only the
@@ -6094,6 +6405,7 @@ export class AcpProfileAdapter extends LlmAdapter {
 
   private async closeOwnedResources(): Promise<void> {
     const failures: unknown[] = []
+    this.clearIdleSweepTimer()
     this.projectionAdmissionClosed = true
     if (this.ownsAntigravitySubagents) this.antigravitySubagents?.dispose()
     if (this.ownsAntigravityMainSync) this.antigravityMainSync?.dispose()
@@ -6197,6 +6509,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       }
     }
     this.runtimes.delete(key)
+    this.syncIdleSweepTimer()
     this.controlsChanged?.(sessionId)
     await runtime.close().catch(() => undefined)
   }
@@ -6392,6 +6705,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           runtime.acpSessionId !== notification.sessionId
         )
           return
+        this.touchRuntime(runtime)
         const kind = notification.update.sessionUpdate
         if (kind === 'available_commands_update' && Array.isArray(notification.update.availableCommands)) {
           this.lastKnownAvailableCommands = notification.update.availableCommands
@@ -6403,6 +6717,8 @@ export class AcpProfileAdapter extends LlmAdapter {
       },
     })
     this.terminalOutcomes.set(runtime, outcomes)
+    this.runtimeEnvHashes.set(runtime, effectiveLaunchEnvHash(profile))
+    this.touchRuntime(runtime)
     return runtime
   }
 

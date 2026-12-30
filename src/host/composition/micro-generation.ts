@@ -20,6 +20,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AcpAgentConfig } from '../../domain/session/agent-config.ts'
+import type { AcpRuntimeLifecycleConfig } from './config.ts'
 import type { AcpAgentSessionOptionWrite, AcpAgentSessionSnapshotView } from '../../contract/remote.ts'
 import type { AcpBindingData, AcpRecoveryState } from '../../persistence/sidecar.ts'
 import type { AcpProbeCacheEntry } from './llm-stub.ts'
@@ -873,6 +874,12 @@ export class AcpMicroGenerationManager {
     }
   }
 
+  configureRuntimeLifecycle(config: AcpRuntimeLifecycleConfig): void {
+    for (const rec of this.liveGenerations()) {
+      rec.generation.configureRuntimeLifecycle?.(config)
+    }
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
@@ -1269,6 +1276,12 @@ export class ProfileAdapterSlotProxy extends LlmAdapter {
   configureApprovalReview(enabled: boolean, devinModel: string): void {
     for (const rec of this.manager.liveGenerations()) {
       rec.generation.peekProfile(this.profileId)?.configureApprovalReview(enabled, devinModel)
+    }
+  }
+
+  configureRuntimeLifecycle(config: AcpRuntimeLifecycleConfig): void {
+    for (const rec of this.manager.liveGenerations()) {
+      rec.generation.peekProfile(this.profileId)?.configureRuntimeLifecycle?.(config)
     }
   }
 

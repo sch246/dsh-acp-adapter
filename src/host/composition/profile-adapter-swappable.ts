@@ -11,6 +11,7 @@
 /// <reference types="node" />
 
 import { createDshToolBridge, createDshToolBridgeKey } from '../tools/bridge.ts'
+import type { AcpRuntimeLifecycleConfig } from './config.ts'
 import { AcpProfileAdapter } from './profile-adapter.ts'
 import {
   ACP_SWAPPABLE_ABI_VERSION,
@@ -84,6 +85,9 @@ export function createSwappableProfileRuntime(
     )
     const review = deps.readReviewConfig()
     adapter.configureApprovalReview(review.enabled, review.devinModel)
+    if (deps.readRuntimeLifecycleConfig !== undefined) {
+      adapter.configureRuntimeLifecycle(deps.readRuntimeLifecycleConfig())
+    }
     adapters.set(profileId, adapter)
     return adapter
   }
@@ -120,6 +124,11 @@ export function createSwappableProfileRuntime(
     configureApprovalReview(enabled: boolean, devinModel: string): void {
       for (const adapter of adapters.values()) {
         adapter.configureApprovalReview(enabled, devinModel)
+      }
+    },
+    configureRuntimeLifecycle(config: AcpRuntimeLifecycleConfig): void {
+      for (const adapter of adapters.values()) {
+        adapter.configureRuntimeLifecycle(config)
       }
     },
     async dispose(): Promise<void> {

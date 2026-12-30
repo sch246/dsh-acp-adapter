@@ -439,11 +439,25 @@ describe('acpSettingsSchema', () => {
     for (const model of ['', ' bad', 'model\nname', '--cloud', 'a'.repeat(513), null]) {
       expect(() => acpSettingsSchema({ devinReviewModel: model })).toThrow('model')
     }
+    expect(acpSettingsSchema({ idleTimeoutMinutes: 30, maxLiveRuntimes: 4 })).toMatchObject({
+      idleTimeoutMinutes: 30,
+      maxLiveRuntimes: 4,
+    })
+    expect(() => acpSettingsSchema({ idleTimeoutMinutes: -1 })).toThrow('idleTimeoutMinutes')
+    expect(() => acpSettingsSchema({ idleTimeoutMinutes: Number.NaN })).toThrow('idleTimeoutMinutes')
+    expect(() => acpSettingsSchema({ maxLiveRuntimes: -1 })).toThrow('maxLiveRuntimes')
+    expect(() => acpSettingsSchema({ maxLiveRuntimes: 1.5 })).toThrow('maxLiveRuntimes')
   })
   it.each([undefined, {}, { agents: {} }, { agents: {}, searchableModelPicker: true }])(
     'resolves an empty or legacy settings section to the defaults (%j)',
     (section) => {
-      expect(acpSettingsSchema(section)).toEqual({ agents: {}, aiApproval: false, devinReviewModel: 'swe-2-high' })
+      expect(acpSettingsSchema(section)).toEqual({
+        agents: {},
+        aiApproval: false,
+        devinReviewModel: 'swe-2-high',
+        idleTimeoutMinutes: 60,
+        maxLiveRuntimes: 0,
+      })
     },
   )
 
@@ -505,6 +519,8 @@ describe('acpSettingsSchema', () => {
       agents: { devin: { name: 'Devin', command: 'devin', args: [], env: {} } },
       aiApproval: false,
       devinReviewModel: 'swe-2-high',
+      idleTimeoutMinutes: 60,
+      maxLiveRuntimes: 0,
     })
   })
 

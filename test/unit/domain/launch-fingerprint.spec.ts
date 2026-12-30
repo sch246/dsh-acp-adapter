@@ -6,6 +6,7 @@ import {
   acpLaunchEnvironment,
   acpLaunchFingerprint,
   acpLaunchFingerprintsCompatible,
+  effectiveLaunchEnvHash,
   profileLaunchIdentityHash,
 } from '../../../src/domain/session/launch-fingerprint.ts'
 import { acpCanonicalHash16 } from '../../../src/persistence/sidecar.ts'
@@ -169,25 +170,70 @@ describe('effective launch environment identity', () => {
 })
 
 describe('registry reference upgrade continuity', () => {
-  it('ignores retired reference versions, retaining execution identity fields', () => {
+  it('ignores retired reference versions and non-identity env overrides while retaining hard execution identity', () => {
     const current = acpLaunchFingerprint(baseInput())
     const old = { ...current, adapterVersion: '1.6.2', wrappedCliVersion: '0.36.1' }
     expect(acpCanonicalHash16(old)).not.toBe(acpCanonicalHash16(current))
     expect(acpLaunchFingerprintsCompatible(old, current)).toBe(true)
+    expect(acpLaunchFingerprintsCompatible(old, { ...current, envKeys: [], explicitEnv: [] })).toBe(true)
+    expect(
+      acpLaunchFingerprintsCompatible(
+        current,
+        acpLaunchFingerprint({
+          ...baseInput(),
+          config: { ...baseConfig(), env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '350K' } },
+        }),
+      ),
+    ).toBe(true)
     for (const changed of [
       { command: 'other' },
       { args: ['--other'] },
       { profileId: 'renamed' },
       { descriptorId: 'claude' },
-      { explicitEnv: [] },
       { nativeStateEnv: [] },
       { envRefs: [{ key: 'KEY', present: true }] },
       { executableOverride: { name: 'OVERRIDE', present: true } },
     ])
       expect(acpLaunchFingerprintsCompatible(old, { ...current, ...changed }), JSON.stringify(changed)).toBe(false)
+    // State-dir overrides in config.env still break compatibility through nativeStateEnv.
+    expect(
+      acpLaunchFingerprintsCompatible(
+        current,
+        acpLaunchFingerprint({
+          ...baseInput(),
+          config: { ...baseConfig(), env: { CODEX_HOME: '/isolated/codex' } },
+        }),
+      ),
+    ).toBe(false)
     const { nativeStateEnv: _, ...incomplete } = current
     expect(acpLaunchFingerprintsCompatible(incomplete, current)).toBe(false)
     expect(old.adapterVersion).toBe('1.6.2')
+  })
+})
+
+describe('effectiveLaunchEnvHash（实际合并环境值比对）', () => {
+  it('treats explicit overrides matching scrubbed parent env, key reordering, and A->B->A reverts as identical', () => {
+    const parent = {
+      PATH: '/usr/bin',
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '250K',
+      DSH_SECRET_TOKEN: 'scrubbed-by-host',
+      OPENAI_API_KEY: 'scrubbed-by-host',
+    }
+    const inheritedHash = effectiveLaunchEnvHash({ env: {} }, parent)
+    const sameAsParentHash = effectiveLaunchEnvHash({ env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '250K' } }, parent)
+    expect(sameAsParentHash).toBe(inheritedHash)
+
+    const changedHash = effectiveLaunchEnvHash({ env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '350K' } }, parent)
+    expect(changedHash).not.toBe(inheritedHash)
+    expect(effectiveLaunchEnvHash({ env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '250K' } }, parent)).toBe(inheritedHash)
+
+    const orderA = effectiveLaunchEnvHash({ env: { FOO: '1', BAR: '2' } }, parent)
+    const orderB = effectiveLaunchEnvHash({ env: { BAR: '2', FOO: '1' } }, parent)
+    expect(orderA).toBe(orderB)
+
+    // Explicitly opting a scrubbed parent credential back into config.env IS a real child env change.
+    const explicitCredHash = effectiveLaunchEnvHash({ env: { OPENAI_API_KEY: 'scrubbed-by-host' } }, parent)
+    expect(explicitCredHash).not.toBe(inheritedHash)
   })
 })
 

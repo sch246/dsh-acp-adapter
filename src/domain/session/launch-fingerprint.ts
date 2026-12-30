@@ -1,22 +1,17 @@
 /**
- * launch fingerprint 的组装真源（resume 预检②的 blocking 指纹）。
- * 由 profile adapter 在每次会话建立/续接时计算一次，写入 binding
- * 并与既有 binding 做 canonical 哈希预检；只忽略已移除的目录版本参考字段，
- * 其他启动身份变化仍以 'profile-changed' 阻断。
+ * launch fingerprint 的组装真源（resume 预检②的 blocking 指纹）与实际生效环境哈希。
  *
- * 分量清单（全部 secret-free）：
- * - `command`/`args`/`envKeys`： 既有分量（profile config 原文 + 排序键名）。
- * - `profileId`/`descriptorId`：profile 身份与 runtime 绑定（保留旧字段名）。
- * - `adapterVersion`/`wrappedCliVersion`：恒 null。
- * - `envRefs`：保留为 null，不接管 Agent 凭证。
- * - `executableOverride`：高级 CLI override env 的 `{name,present}` 或 null。
- * - `nativeStateEnv`：Agent 原生状态目录相关环境键的存在性与路径 hash；
- *   HOME/CODEX_HOME/XDG 等变化会阻止把旧 Agent 上下文交给新运行环境。
+ * 三级配置对比边界：
+ * - 一级（纯适配器/管理字段）：name / loginHint / idleTimeoutMinutes / maxLiveRuntimes 等，
+ *   不进硬身份也不进环境哈希，热更新零重启。
+ * - 二级（实际生效环境变量）：通过 {@link effectiveLaunchEnvHash} 计算「脱敏父环境 + config.env」
+ *   合并后的真实值哈希；与既有绑定兼容（不触发 ACP_PROFILE_CHANGED），且当父环境已含同值或改回原值时
+ *   哈希不变、零重启；仅当子进程实际拿到的环境变量确实变化时，由 adapter 在空闲/下次发言前优雅热切并 resume。
+ * - 三级（硬启动身份）：command / args / profileId / descriptorId(runtime) / envRefs /
+ *   executableOverride / nativeStateEnv(HOME/CODEX_HOME/KIMI_CODE_HOME/CLAUDE_CONFIG_DIR/XDG_*)；
+ *   只有硬身份变化才以 'profile-changed' 阻断既有绑定，防止跨二进制或跨状态目录串会话。
  *
- * 显式**不进** blocking 指纹的分量（保持既有语义）：
- * - canonical cwd：由 binding.canonicalCwd 与预检①（'cwd-changed'）覆盖。
- * - capability/config hash：保持 advisory（capabilityHash/configHash 字段
- *   只记录不阻断），保住热切换与 devin 既有行为。
+ * 持久化 `acpLaunchFingerprint` 仍保持原有字段形态以兼容既有 sidecar 绑定记录与历史基线。
  *
  * @module @zaimokuza/dsh-acp-adapter/domain/session/launch-fingerprint
  */
@@ -44,20 +39,68 @@ export interface AcpLaunchEnvironmentInput {
   readonly [key: string]: unknown
 }
 
+// Mirrors `@deepseek-ai/dsh-subprocess`'s `scrubbedParentEnv` rules so actual
+// effective env comparison matches what a spawned ACP child process receives.
+const SCRUBBED_SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
+const SCRUBBED_DSH_ENV_PREFIX = 'DSH_'
+
+function normalizeHardIdentityFingerprint(value: AcpLaunchFingerprint): AcpLaunchFingerprint {
+  return {
+    ...value,
+    envKeys: [],
+    explicitEnv: [],
+    adapterVersion: null,
+    wrappedCliVersion: null,
+    mcpFingerprint: null,
+  }
+}
+
 /**
- * One secret-free identity for a configured profile.  Both route registration
- * and the per-call runtime use this value, so runtime/launch edits
- * cannot drift into two different cache policies.  Environment values are
- * hashed individually; neither this identity nor its callers retain tokens in
- * an index, log, or sidecar record.
+ * One secret-free hard launch identity for a configured profile. Both route
+ * registration and per-session runtime keys use this value. Non-identity
+ * `config.env` tuning (such as compact thresholds or proxy vars that do not
+ * alter native state dirs or executable overrides) keeps this identity stable
+ * so saved bindings remain continuable without `ACP_PROFILE_CHANGED`.
  */
 export function profileLaunchIdentityHash(
   profileId: string,
   config: AcpStubAgentConfig,
   env: Record<string, string | undefined> = process.env,
 ): string {
-  const fingerprint = acpLaunchFingerprint({ profileId, config, env })
+  const fingerprint = normalizeHardIdentityFingerprint(acpLaunchFingerprint({ profileId, config, env }))
   return createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex').slice(0, 16)
+}
+
+/**
+ * Secret-free canonical hash of the actual merged environment a child process
+ * will receive (`scrubbed(parentEnv)` overlaid with `config.env`).
+ *
+ * - Identical when `config.env` explicitly writes a value already inherited from
+ *   the scrubbed parent environment (e.g. `AGY_CLI_AUTO_COMPACT_OVERRIDE=250K`).
+ * - Identical across key reordering and A -> B -> A reverts.
+ * - Changes whenever the effective value seen by the child actually differs
+ *   (including adding an explicit credential key that parent scrubbing removed,
+ *   changing a threshold, or removing an override whose value differs from parent).
+ */
+export function effectiveLaunchEnvHash(
+  config: Pick<AcpStubAgentConfig, 'env'>,
+  parentEnv: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const merged = new Map<string, string>()
+  for (const [key, value] of Object.entries(parentEnv)) {
+    if (
+      value !== undefined &&
+      !SCRUBBED_SENSITIVE_ENV_PATTERN.test(key) &&
+      !key.toUpperCase().startsWith(SCRUBBED_DSH_ENV_PREFIX)
+    ) {
+      merged.set(key, value)
+    }
+  }
+  for (const [key, value] of Object.entries(config.env)) {
+    if (value !== undefined) merged.set(key, value)
+  }
+  const canonical = [...merged.entries()].sort(([left], [right]) => left.localeCompare(right))
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 16)
 }
 
 /**
@@ -133,16 +176,14 @@ export function acpLaunchFingerprint(input: AcpLaunchFingerprintInput): AcpLaunc
   }
 }
 
-/** Ignore retired catalog versions and manual tool lists, retaining execution identity.
+/** Ignore retired catalog versions, manual tool lists, and non-identity env overrides.
  * Saved bindings are never rewritten: fork evidence and mode intents still refer
- * to the exact persisted record. This does not relax runtime Agent identity checks.
+ * to the exact persisted record. Hard execution identity (command, args, profile,
+ * runtime, executable override, and native state directories) remains strictly enforced.
  */
 export function acpLaunchFingerprintsCompatible(saved: AcpLaunchFingerprint, current: AcpLaunchFingerprint): boolean {
-  const normalize = (value: AcpLaunchFingerprint) => ({
-    ...value,
-    adapterVersion: null,
-    wrappedCliVersion: null,
-    mcpFingerprint: null,
-  })
-  return acpCanonicalHash16(normalize(saved)) === acpCanonicalHash16(normalize(current))
+  return (
+    acpCanonicalHash16(normalizeHardIdentityFingerprint(saved)) ===
+    acpCanonicalHash16(normalizeHardIdentityFingerprint(current))
+  )
 }

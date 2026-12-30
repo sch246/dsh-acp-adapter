@@ -16,6 +16,8 @@ it('reads both sides of the native import rename without rewriting the old confi
       agents: { codex: { name: 'Codex', command: 'codex-acp', args: [], env: {} } },
       aiApproval: false,
       devinReviewModel: 'swe-2-high',
+      idleTimeoutMinutes: 60,
+      maxLiveRuntimes: 0,
     }
     expect(await readLegacyAcpSettings(home)).toEqual(expected)
     await rename(join(home, 'settings.yaml'), join(home, 'settings.yaml.imported'))
@@ -34,12 +36,16 @@ it('publishes a rehydratable form while keeping host-only Agent validation', asy
   delete schema.dict!.agents!.meta.volatile
   delete schema.dict!.aiApproval!.meta.volatile
   delete schema.dict!.devinReviewModel!.meta.volatile
+  delete schema.dict!.idleTimeoutMinutes!.meta.volatile
+  delete schema.dict!.maxLiveRuntimes!.meta.volatile
   const value = { agents: { codex: { name: 'Codex', command: 'codex-acp', args: [], env: {} } } }
   expect(schema({ ...value, searchableModelPicker: true })).toEqual({
     ...value,
     searchableModelPicker: true,
     aiApproval: false,
     devinReviewModel: 'swe-2-high',
+    idleTimeoutMinutes: 60,
+    maxLiveRuntimes: 0,
   })
   expect(Config(value).agents.get()).toEqual(value.agents)
   expect(Config({ ...value, searchableModelPicker: true }).agents.get()).toEqual(value.agents)

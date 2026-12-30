@@ -13,15 +13,29 @@ import { DEFAULT_DEVIN_REVIEW_MODEL, isDevinReviewModel } from '../../contract/d
 
 import { isOpenCodeReviewModel } from '../../contract/opencode-review.ts'
 
+export const DEFAULT_IDLE_TIMEOUT_MINUTES = 60
+export const DEFAULT_MAX_LIVE_RUNTIMES = 0
+
+export interface AcpRuntimeLifecycleConfig {
+  /** Idle minutes before an inactive ACP subprocess is gracefully closed (0 disables idle sleep). */
+  readonly idleTimeoutMinutes: number
+  /** Maximum simultaneous live ACP subprocesses per profile (0 = unlimited). */
+  readonly maxLiveRuntimes: number
+}
+
 export interface AcpSettings {
   agents: Record<string, AcpAgentConfig>
   aiApproval: boolean
   devinReviewModel: string
+  idleTimeoutMinutes: number
+  maxLiveRuntimes: number
 }
 export interface Config {
   agents: Volatile<Record<string, AcpAgentConfig>>
   aiApproval: Volatile<boolean>
   devinReviewModel: Volatile<string>
+  idleTimeoutMinutes?: Volatile<number>
+  maxLiveRuntimes?: Volatile<number>
 }
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -140,12 +154,22 @@ export const acpSettingsSchema: ((value: unknown) => AcpSettings) & { toJSON(): 
     const devinReviewModel =
       value['devinReviewModel'] === undefined ? DEFAULT_DEVIN_REVIEW_MODEL : value['devinReviewModel']
     if (!isDevinReviewModel(devinReviewModel)) throw new TypeError('dsh-acp settings: invalid Devin reviewer model ID')
+    const idleTimeoutMinutes =
+      value['idleTimeoutMinutes'] === undefined ? DEFAULT_IDLE_TIMEOUT_MINUTES : value['idleTimeoutMinutes']
+    if (typeof idleTimeoutMinutes !== 'number' || !Number.isFinite(idleTimeoutMinutes) || idleTimeoutMinutes < 0) {
+      throw new TypeError('dsh-acp settings: "idleTimeoutMinutes" must be a non-negative finite number')
+    }
+    const maxLiveRuntimes =
+      value['maxLiveRuntimes'] === undefined ? DEFAULT_MAX_LIVE_RUNTIMES : value['maxLiveRuntimes']
+    if (typeof maxLiveRuntimes !== 'number' || !Number.isInteger(maxLiveRuntimes) || maxLiveRuntimes < 0) {
+      throw new TypeError('dsh-acp settings: "maxLiveRuntimes" must be a non-negative integer')
+    }
     const rawAgents = value['agents'] ?? {}
     if (!isPlainObject(rawAgents)) throw new TypeError('dsh-acp settings: "agents" must be a map of agent id → config')
     const agents: Record<string, AcpAgentConfig> = {}
     for (const [id, raw] of Object.entries(rawAgents)) agents[id] = agentConfigOf(id, raw)
     assertSingletonRuntimes(agents)
-    return { agents, aiApproval, devinReviewModel }
+    return { agents, aiApproval, devinReviewModel, idleTimeoutMinutes, maxLiveRuntimes }
   },
   { toJSON: () => SettingsSchema.toJSON() },
 )
@@ -167,12 +191,16 @@ const SettingsSchema = z.object({
   agents: AgentsSchema.default({}),
   aiApproval: z.boolean().default(false),
   devinReviewModel: z.string().default(DEFAULT_DEVIN_REVIEW_MODEL),
+  idleTimeoutMinutes: z.number().min(0).default(DEFAULT_IDLE_TIMEOUT_MINUTES),
+  maxLiveRuntimes: z.number().min(0).default(DEFAULT_MAX_LIVE_RUNTIMES),
 })
 /** Native volatile fields; Loader validates before publishing an atomic live update. */
 const NativeConfig = z.object({
   agents: AgentsSchema.default({}).volatile(),
   aiApproval: z.boolean().default(false).volatile(),
   devinReviewModel: z.string().default(DEFAULT_DEVIN_REVIEW_MODEL).volatile(),
+  idleTimeoutMinutes: z.number().min(0).default(DEFAULT_IDLE_TIMEOUT_MINUTES).volatile(),
+  maxLiveRuntimes: z.number().min(0).default(DEFAULT_MAX_LIVE_RUNTIMES).volatile(),
 })
 // Business validation belongs to Loader, not to a serialized browser callback.
 // Keep the native schema/prototype intact so forms can rehydrate its plain JSON.
