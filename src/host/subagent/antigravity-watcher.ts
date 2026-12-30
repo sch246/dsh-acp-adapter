@@ -38,6 +38,9 @@ export { resolveAgyBrainRoot, resolveAgyFullTranscriptPath, resolveAgyTranscript
 
 const FAST_POLL_MS = 500
 const IDLE_POLL_MS = 3_000
+const COLD_POLL_MS = 30_000
+const CHILD_COLD_AFTER_MS = 10 * 60_000
+const TAILER_CACHE_EVICT_IDLE_MS = 60_000
 const WAKE_HOT_MS = 8_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -106,6 +109,8 @@ interface WatchedChildEntry {
   tailer: SafeJsonlTailer
   hotUntil: number
   lastTurnOpen: boolean
+  lastActiveMs: number
+  lastColdCheckMs: number
 }
 
 export interface AntigravitySubagentTrackerDeps {
@@ -148,8 +153,8 @@ export class SafeJsonlTailer {
   private lines: JsonlTailRecord[] = []
   private readonly fullLineCache = new Map<number, Record<string, unknown>>()
   private readonly lastIoErrorByOp = new Map<string, string>()
-  private fullTranscriptLines?: string[]
-  private fullTranscriptStamp?: string
+  private fullTranscriptLines: string[] | undefined
+  private fullTranscriptStamp: string | undefined
 
   constructor(filePath: string, fullFilePath?: string, onWarn?: (message: string) => void) {
     this.filePath = filePath
@@ -184,6 +189,53 @@ export class SafeJsonlTailer {
     return st.ino !== this.inode || st.size !== this.lastSize || st.mtimeMs !== this.lastMtimeMs
   }
 
+  getObservedStat(): { readonly inode: number; readonly size: number; readonly mtimeMs: number } | undefined {
+    if (this.inode === undefined) return undefined
+    return { inode: this.inode, size: this.lastSize, mtimeMs: this.lastMtimeMs }
+  }
+
+  hasCachedRecords(): boolean {
+    return this.lines.length > 0 || this.fullLineCache.size > 0 || this.fullTranscriptLines !== undefined
+  }
+
+  /**
+   * Seed file-stat observation without reading/parsing the transcript into RAM.
+   * Subsequent `hasFileChanged()` returns false until the file actually mutates,
+   * at which point `poll()` reloads cleanly from offset 0.
+   */
+  primeObservedStat(stat: { readonly inode: number; readonly size: number; readonly mtimeMs: number }): void {
+    this.offset = 0
+    this.inode = stat.inode
+    this.lastSize = stat.size
+    this.lastMtimeMs = stat.mtimeMs
+    this.remainder = Buffer.alloc(0)
+    this.lines = []
+    this.fullLineCache.clear()
+    this.fullTranscriptLines = undefined
+    this.fullTranscriptStamp = undefined
+  }
+
+  /**
+   * Release parsed records while retaining observed file-stat metadata so cold
+   * sessions occupy ~O(1) RAM yet still detect future edits via `hasFileChanged()`.
+   */
+  evictMemoryCache(): void {
+    if (
+      this.lines.length === 0 &&
+      this.fullLineCache.size === 0 &&
+      this.fullTranscriptLines === undefined &&
+      this.remainder.length === 0
+    ) {
+      return
+    }
+    this.offset = 0
+    this.remainder = Buffer.alloc(0)
+    this.lines = []
+    this.fullLineCache.clear()
+    this.fullTranscriptLines = undefined
+    this.fullTranscriptStamp = undefined
+  }
+
   reset(): void {
     this.offset = 0
     this.inode = undefined
@@ -192,6 +244,8 @@ export class SafeJsonlTailer {
     this.remainder = Buffer.alloc(0)
     this.lines = []
     this.fullLineCache.clear()
+    this.fullTranscriptLines = undefined
+    this.fullTranscriptStamp = undefined
     this.lastIoErrorByOp.clear()
   }
 
@@ -254,27 +308,33 @@ export class SafeJsonlTailer {
 
     let start = 0
     let appended = false
-    while (start < combined.length) {
-      const nl = combined.indexOf(0x0a, start)
-      if (nl === -1) break
-      const rawLine = combined.subarray(start, nl).toString('utf8').replace(/\r$/, '').trim()
-      start = nl + 1
-      if (rawLine.length === 0) continue
-      try {
-        const parsed = JSON.parse(rawLine) as Record<string, unknown>
-        const lineIndex = this.lines.length
-        const hydrated = this.hydrateIfTruncated(lineIndex, parsed)
-        this.lines.push({ lineIndex, obj: hydrated })
-        appended = true
-      } catch (error) {
-        // Corrupt line inside an already newline-terminated slot; skip without losing offset
-        this.onWarn?.(
-          `dsh-acp: skipped malformed JSONL line in ${this.filePath} at index ${this.lines.length}: ${errorMessage(error)}`,
-        )
+    try {
+      while (start < combined.length) {
+        const nl = combined.indexOf(0x0a, start)
+        if (nl === -1) break
+        const rawLine = combined.subarray(start, nl).toString('utf8').replace(/\r$/, '').trim()
+        start = nl + 1
+        if (rawLine.length === 0) continue
+        try {
+          const parsed = JSON.parse(rawLine) as Record<string, unknown>
+          const lineIndex = this.lines.length
+          const hydrated = this.hydrateIfTruncated(lineIndex, parsed)
+          this.lines.push({ lineIndex, obj: hydrated })
+          appended = true
+        } catch (error) {
+          // Corrupt line inside an already newline-terminated slot; skip without losing offset
+          this.onWarn?.(
+            `dsh-acp: skipped malformed JSONL line in ${this.filePath} at index ${this.lines.length}: ${errorMessage(error)}`,
+          )
+        }
       }
+      this.remainder = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0)
+      return { changed: appended, records: this.lines }
+    } finally {
+      // Full-transcript line buffer only serves single-poll batch hydration; release immediately.
+      this.fullTranscriptLines = undefined
+      this.fullTranscriptStamp = undefined
     }
-    this.remainder = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0)
-    return { changed: appended, records: this.lines }
   }
 
   private getFullTranscriptLines(): string[] {
@@ -515,6 +575,7 @@ export class AntigravitySubagentTracker {
   private pollingFast = false
   private pollingIdle = false
   private disposed = false
+  private bootstrapPromise: Promise<void> | undefined
 
   constructor(deps: AntigravitySubagentTrackerDeps) {
     this.sidecar = deps.sidecar
@@ -537,29 +598,84 @@ export class AntigravitySubagentTracker {
 
   async bootstrapFromSidecar(): Promise<void> {
     if (this.disposed || !this.sidecar) return
+    if (!this.writer()) return
+    if (this.bootstrapPromise !== undefined) return this.bootstrapPromise
+    this.bootstrapPromise = this.runBootstrapFromSidecar().catch((error: unknown) => {
+      this.bootstrapPromise = undefined
+      throw error
+    })
+    return this.bootstrapPromise
+  }
+
+  private async runBootstrapFromSidecar(): Promise<void> {
+    if (this.disposed || !this.sidecar) return
     const w = this.writer()
     if (!w) return
     const stored = this.sidecar.listLiveSubagentChildren?.() ?? []
     for (const rec of stored) {
+      if (this.disposed) return
       const entry = this.ensureChildTracked(rec.vendorChildId, rec.parentDshSessionId, false)
+      entry.lastActiveMs = rec.updatedAt || 0
+      const recState = rec.state as {
+        turnOpen?: unknown
+        lastStepErrored?: unknown
+        catalogPublished?: unknown
+        syncedFileInode?: unknown
+        syncedFileSize?: unknown
+        syncedFileMtimeMs?: unknown
+      }
+      if (
+        recState.turnOpen === false &&
+        recState.lastStepErrored !== true &&
+        recState.catalogPublished === true &&
+        typeof recState.syncedFileInode === 'number' &&
+        typeof recState.syncedFileSize === 'number' &&
+        typeof recState.syncedFileMtimeMs === 'number'
+      ) {
+        try {
+          const st = statSync(entry.tailer.filePath)
+          if (
+            st.ino === recState.syncedFileInode &&
+            st.size === recState.syncedFileSize &&
+            Math.trunc(st.mtimeMs) === Math.trunc(recState.syncedFileMtimeMs)
+          ) {
+            entry.tailer.primeObservedStat({ inode: st.ino, size: st.size, mtimeMs: st.mtimeMs })
+            entry.lastTurnOpen = false
+            continue
+          }
+        } catch {
+          /* fall through to normal poll if transcript cannot be stat'd */
+        }
+      }
       const { records } = entry.tailer.poll()
       if (records.length > 0) {
-        await w
+        const observed = entry.tailer.getObservedStat()
+        const res = await w
           .syncSteps(rec.vendorChildId, normalizeAgyTranscriptSteps(records), {
             forceRunning: false,
             isBootstrap: true,
+            fileInode: observed?.inode,
+            fileSize: observed?.size,
             fileMtimeMs: entry.tailer.lastMtimeMs,
           })
           .catch((error: unknown) => {
             this.warn(
               `dsh-acp: failed to sync bootstrapped agy child ${rec.vendorChildId}: ${errorMessage(error)}`,
             )
+            return undefined
           })
+        if (res) {
+          entry.lastTurnOpen = res.turnOpen === true
+          if (!res.running && !res.turnOpen) entry.tailer.evictMemoryCache()
+        }
+      } else {
+        entry.tailer.evictMemoryCache()
       }
     }
     try {
       const bindings = (await this.sidecar.listBindings?.()) ?? []
       for (const entry of bindings) {
+        if (this.disposed) return
         const binding = entry?.binding
         if (!binding || binding.provider !== `acp-${this.profileId}`) continue
         if (typeof binding.agentSessionId !== 'string' || !UUID_RE.test(binding.agentSessionId)) continue
@@ -595,96 +711,152 @@ export class AntigravitySubagentTracker {
     if (!w) return
     const parentTranscript = resolveAgyTranscriptPath(info.acpSessionId, this.brainRoot)
     const parentFull = resolveAgyFullTranscriptPath(info.acpSessionId, this.brainRoot)
-    const hasParentTranscript = Boolean(parentTranscript && existsSync(parentTranscript))
+    let parentStat: { readonly ino: number; readonly size: number; readonly mtimeMs: number } | undefined
+    if (parentTranscript) {
+      try {
+        const st = statSync(parentTranscript)
+        parentStat = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs }
+      } catch {
+        parentStat = undefined
+      }
+    }
+    const hasParentTranscript = parentStat !== undefined
     const swarmDir = resolveAgySwarmDir(info.acpSessionId, this.brainRoot)
     const hasSwarm = swarmDir !== undefined && statSwarmFiles(swarmDir) !== null
     if (!hasParentTranscript && !hasSwarm) return
 
-    if (hasParentTranscript && parentTranscript) {
-      const legacyIdByVendor = new Map<string, string>()
-      try {
-        const acts = (await this.sidecar?.activitySnapshot?.(SessionId(info.dshSessionId), 200)) ?? []
-        for (const act of acts) {
-          if (!act.rawDetail) continue
-          try {
-            const parsed = JSON.parse(act.rawDetail) as {
-              projectedChildSessionId?: unknown
-              childConversationId?: unknown
-            }
-            if (typeof parsed.projectedChildSessionId === 'string' && parsed.projectedChildSessionId.length > 0) {
-              if (typeof parsed.childConversationId === 'string' && UUID_RE.test(parsed.childConversationId)) {
-                legacyIdByVendor.set(parsed.childConversationId.toLowerCase(), parsed.projectedChildSessionId)
-              } else if (typeof act.activityId === 'string') {
-                const m = act.activityId.match(/:delegated-record:([0-9a-f-]{36})$/i)
-                if (m) legacyIdByVendor.set(m[1]!.toLowerCase(), parsed.projectedChildSessionId)
+    if (hasParentTranscript && parentTranscript && parentStat) {
+      const prevAdoption = this.sidecar?.getAntigravityParentAdoption?.(info.dshSessionId)
+      const parentUnchanged =
+        prevAdoption !== undefined &&
+        prevAdoption.acpSessionId === info.acpSessionId &&
+        prevAdoption.fileInode === parentStat.ino &&
+        prevAdoption.fileSize === parentStat.size &&
+        prevAdoption.fileMtimeMs === Math.trunc(parentStat.mtimeMs)
+
+      if (!parentUnchanged) {
+        const legacyIdByVendor = new Map<string, string>()
+        try {
+          const links =
+            this.sidecar?.listLegacyProjectedChildLinks !== undefined
+              ? await this.sidecar.listLegacyProjectedChildLinks(SessionId(info.dshSessionId))
+              : ((await this.sidecar?.activitySnapshot?.(SessionId(info.dshSessionId), 200)) ?? []).flatMap((act) =>
+                  act.rawDetail ? [{ activityId: act.activityId, rawDetail: act.rawDetail }] : [],
+                )
+          for (const act of links) {
+            try {
+              const parsed = JSON.parse(act.rawDetail) as {
+                projectedChildSessionId?: unknown
+                childConversationId?: unknown
               }
+              if (typeof parsed.projectedChildSessionId === 'string' && parsed.projectedChildSessionId.length > 0) {
+                if (typeof parsed.childConversationId === 'string' && UUID_RE.test(parsed.childConversationId)) {
+                  legacyIdByVendor.set(parsed.childConversationId.toLowerCase(), parsed.projectedChildSessionId)
+                } else if (typeof act.activityId === 'string') {
+                  const m = act.activityId.match(/:delegated-record:([0-9a-f-]{36})$/i)
+                  if (m) legacyIdByVendor.set(m[1]!.toLowerCase(), parsed.projectedChildSessionId)
+                }
+              }
+            } catch {
+              /* ignore non-JSON detail */
             }
-          } catch {
-            /* ignore non-JSON detail */
+          }
+        } catch (error) {
+          this.warn(
+            `dsh-acp: failed to read legacy delegated links for agy child adoption (${info.dshSessionId}): ${errorMessage(error)}`,
+          )
+        }
+
+        const tailer = new SafeJsonlTailer(parentTranscript, parentFull, (msg) => this.warn(msg))
+        const { records } = tailer.poll()
+        const spawns = extractParentSpawnRecords(records)
+        let adoptedAllCleanly = true
+        for (const sp of spawns) {
+          const vendorId = sp.conversationId.toLowerCase()
+          const existingChildRec = this.sidecar?.getLiveSubagentChildByVendorId?.(vendorId)
+          const existingTracked = this.children.get(vendorId)
+          if (
+            existingChildRec !== undefined &&
+            existingTracked !== undefined &&
+            !existingTracked.lastTurnOpen &&
+            !existingTracked.tailer.hasFileChanged()
+          ) {
+            continue
+          }
+          const childPath = resolveAgyTranscriptPath(vendorId, this.brainRoot)
+          if (!childPath || !existsSync(childPath)) continue
+          const childTailer = new SafeJsonlTailer(
+            childPath,
+            resolveAgyFullTranscriptPath(vendorId, this.brainRoot),
+            (msg) => this.warn(msg),
+          )
+          const initialSteps = normalizeAgyTranscriptSteps(childTailer.poll().records)
+          await w
+            .registerChild({
+              vendorChildId: vendorId,
+              existingDshChildSessionId: legacyIdByVendor.get(vendorId),
+              parentDshSessionId: info.dshSessionId,
+              rootAcpSessionId: info.acpSessionId,
+              profileId: this.profileId,
+              profileKind: 'antigravity',
+              bindingGeneration: info.bindingGeneration ?? 1,
+              label: sp.role || sp.typeName || 'Subagent',
+              cwd: info.cwd,
+              delegationDepth: (info.parentDelegationDepth ?? 0) + 1,
+              transcriptPath: childPath,
+              createdAt: sp.createdAt,
+              initialSteps,
+            })
+            .catch((err) => {
+              adoptedAllCleanly = false
+              this.warn(
+                `dsh-acp: failed to adopt historical agy child ${vendorId}: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            })
+          const entry = this.ensureChildTracked(vendorId, info.dshSessionId, false)
+          entry.tailer = childTailer
+          const observed = childTailer.getObservedStat()
+          const res = await w
+            .syncSteps(vendorId, initialSteps, {
+              forceRunning: false,
+              isBootstrap: true,
+              fileInode: observed?.inode,
+              fileSize: observed?.size,
+              fileMtimeMs: childTailer.lastMtimeMs,
+            })
+            .catch((error: unknown) => {
+              adoptedAllCleanly = false
+              this.warn(`dsh-acp: failed to sync historical agy child ${vendorId}: ${errorMessage(error)}`)
+              return undefined
+            })
+          if (res) {
+            entry.lastTurnOpen = res.turnOpen === true
+            if (!res.running && !res.turnOpen) entry.tailer.evictMemoryCache()
           }
         }
-      } catch (error) {
-        this.warn(
-          `dsh-acp: failed to read activity snapshot for legacy agy child adoption (${info.dshSessionId}): ${errorMessage(error)}`,
-        )
-      }
-
-      const tailer = new SafeJsonlTailer(parentTranscript, parentFull, (msg) => this.warn(msg))
-      const { records } = tailer.poll()
-      const spawns = extractParentSpawnRecords(records)
-      for (const sp of spawns) {
-        const vendorId = sp.conversationId.toLowerCase()
-        const childPath = resolveAgyTranscriptPath(vendorId, this.brainRoot)
-        if (!childPath || !existsSync(childPath)) continue
-        const childTailer = new SafeJsonlTailer(
-          childPath,
-          resolveAgyFullTranscriptPath(vendorId, this.brainRoot),
-          (msg) => this.warn(msg),
-        )
-        const initialSteps = normalizeAgyTranscriptSteps(childTailer.poll().records)
-        await w
-          .registerChild({
-            vendorChildId: vendorId,
-            existingDshChildSessionId: legacyIdByVendor.get(vendorId),
-            parentDshSessionId: info.dshSessionId,
-            rootAcpSessionId: info.acpSessionId,
-            profileId: this.profileId,
-            profileKind: 'antigravity',
-            bindingGeneration: info.bindingGeneration ?? 1,
-            label: sp.role || sp.typeName || 'Subagent',
-            cwd: info.cwd,
-            delegationDepth: (info.parentDelegationDepth ?? 0) + 1,
-            transcriptPath: childPath,
-            createdAt: sp.createdAt,
-            initialSteps,
-          })
-          .catch((err) => {
+        const termSignals = extractParentTerminationSignals(records)
+        const parentState = this.parents.get(info.acpSessionId)
+        for (const sig of termSignals) {
+          parentState?.seenTerminationKeys?.add(sig.key)
+        }
+        await this.applyTerminationSignals(info.dshSessionId, termSignals, true)
+        tailer.evictMemoryCache()
+        if (adoptedAllCleanly) {
+          try {
+            this.sidecar?.upsertAntigravityParentAdoption?.({
+              dshSessionId: info.dshSessionId,
+              acpSessionId: info.acpSessionId,
+              fileInode: parentStat.ino,
+              fileSize: parentStat.size,
+              fileMtimeMs: Math.trunc(parentStat.mtimeMs),
+            })
+          } catch (error) {
             this.warn(
-              `dsh-acp: failed to adopt historical agy child ${vendorId}: ${err instanceof Error ? err.message : String(err)}`,
+              `dsh-acp: failed to persist parent adoption checkpoint (${info.dshSessionId}): ${errorMessage(error)}`,
             )
-          })
-        const entry = this.ensureChildTracked(vendorId, info.dshSessionId, false)
-        entry.tailer = childTailer
-        const res = await w
-          .syncSteps(vendorId, initialSteps, {
-            forceRunning: false,
-            isBootstrap: true,
-            fileMtimeMs: childTailer.lastMtimeMs,
-          })
-          .catch((error: unknown) => {
-            this.warn(`dsh-acp: failed to sync historical agy child ${vendorId}: ${errorMessage(error)}`)
-            return undefined
-          })
-        if (res) {
-          entry.lastTurnOpen = res.turnOpen === true
+          }
         }
       }
-      const termSignals = extractParentTerminationSignals(records)
-      const parentState = this.parents.get(info.acpSessionId)
-      for (const sig of termSignals) {
-        parentState?.seenTerminationKeys?.add(sig.key)
-      }
-      await this.applyTerminationSignals(info.dshSessionId, termSignals, true)
     }
 
     if (hasSwarm) {
@@ -1340,6 +1512,7 @@ export class AntigravitySubagentTracker {
 
   private ensureChildTracked(vendorId: string, parentDshSessionId?: string, hot = false): WatchedChildEntry {
     const id = vendorId.toLowerCase()
+    const now = Date.now()
     let entry = this.children.get(id)
     if (!entry) {
       const transcriptPath = resolveAgyTranscriptPath(id, this.brainRoot) ?? ''
@@ -1348,12 +1521,15 @@ export class AntigravitySubagentTracker {
         vendorChildId: id,
         parentDshSessionId,
         tailer: new SafeJsonlTailer(transcriptPath, fullPath, (msg) => this.warn(msg)),
-        hotUntil: hot ? Date.now() + WAKE_HOT_MS : 0,
+        hotUntil: hot ? now + WAKE_HOT_MS : 0,
         lastTurnOpen: false,
+        lastActiveMs: hot ? now : 0,
+        lastColdCheckMs: 0,
       }
       this.children.set(id, entry)
     } else if (hot) {
-      entry.hotUntil = Math.max(entry.hotUntil, Date.now() + WAKE_HOT_MS)
+      entry.hotUntil = Math.max(entry.hotUntil, now + WAKE_HOT_MS)
+      entry.lastActiveMs = now
     }
     return entry
   }
@@ -1499,12 +1675,32 @@ export class AntigravitySubagentTracker {
       const now = Date.now()
       for (const [vendorId, entry] of this.children.entries()) {
         if (entry.lastTurnOpen || entry.hotUntil > 0) continue
+        if (entry.tailer.hasCachedRecords() && now - entry.lastActiveMs >= TAILER_CACHE_EVICT_IDLE_MS) {
+          entry.tailer.evictMemoryCache()
+        }
+        const isCold = now - entry.lastActiveMs >= CHILD_COLD_AFTER_MS
+        if (isCold && now - entry.lastColdCheckMs < COLD_POLL_MS) continue
+        entry.lastColdCheckMs = now
         if (entry.tailer.hasFileChanged()) {
           entry.hotUntil = now + WAKE_HOT_MS
+          entry.lastActiveMs = now
           await this.pollSingleChild(vendorId, entry)
         }
       }
       for (const parent of this.parents.values()) {
+        const hasActiveChild = [...this.children.values()].some(
+          (c) =>
+            (c.parentDshSessionId === parent.dshSessionId || c.rootDshSessionId === parent.dshSessionId) &&
+            (c.lastTurnOpen || now < c.hotUntil),
+        )
+        if (
+          !hasActiveChild &&
+          this.pendingSpawns.size === 0 &&
+          parent.tailer.hasCachedRecords() &&
+          now - parent.tailer.lastMtimeMs >= TAILER_CACHE_EVICT_IDLE_MS
+        ) {
+          parent.tailer.evictMemoryCache()
+        }
         await this.syncSwarmForParent(parent).catch((error: unknown) => {
           this.warn(`dsh-acp: idle swarm poll failed for ${parent.acpSessionId}: ${errorMessage(error)}`)
         })
@@ -1523,11 +1719,15 @@ export class AntigravitySubagentTracker {
     const wakeDeadline = entry.hotUntil
     if (!changed && !entry.lastTurnOpen && !wakeDeadline) return
     const steps = normalizeAgyTranscriptSteps(records)
+    const observed = entry.tailer.getObservedStat()
     const result = await w.syncSteps(vendorId, steps, {
       forceRunning: inWakeWindow,
+      fileInode: observed?.inode,
+      fileSize: observed?.size,
       fileMtimeMs: entry.tailer.lastMtimeMs,
     })
     if (!result) return
+    if (changed || result.appended > 0 || result.turnOpen) entry.lastActiveMs = now
     const prevTurnOpen = entry.lastTurnOpen
     entry.lastTurnOpen = result.turnOpen === true
     const notifySwarmIfLinked = (): void => {

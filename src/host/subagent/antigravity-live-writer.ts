@@ -71,6 +71,9 @@ export interface LiveSubagentChildState {
   lastActiveAt: number
   lastStepErrored: boolean
   lastErrorMessage?: string | undefined
+  syncedFileInode?: number | undefined
+  syncedFileSize?: number | undefined
+  syncedFileMtimeMs?: number | undefined
 }
 
 export interface ParsedAgySystemMessage {
@@ -102,6 +105,8 @@ export interface RegisterAgyChildInfo {
 export interface SyncAgyStepsOptions {
   readonly forceRunning?: boolean | undefined
   readonly isBootstrap?: boolean | undefined
+  readonly fileInode?: number | undefined
+  readonly fileSize?: number | undefined
   readonly fileMtimeMs?: number | undefined
 }
 
@@ -1200,6 +1205,30 @@ export class AntigravityLiveSubagentWriter {
         await this.sessions.flush(session)
       }
 
+      const shouldRun = (state.turnOpen || sawPendingStep || opts.forceRunning === true) && !stale
+      if (
+        !shouldRun &&
+        !state.turnOpen &&
+        !sawPendingStep &&
+        !state.lastStepErrored &&
+        typeof opts.fileInode === 'number' &&
+        typeof opts.fileSize === 'number' &&
+        typeof opts.fileMtimeMs === 'number' &&
+        opts.fileMtimeMs > 0
+      ) {
+        const truncatedMtime = Math.trunc(opts.fileMtimeMs)
+        if (
+          state.syncedFileInode !== opts.fileInode ||
+          state.syncedFileSize !== opts.fileSize ||
+          state.syncedFileMtimeMs !== truncatedMtime
+        ) {
+          state.syncedFileInode = opts.fileInode
+          state.syncedFileSize = opts.fileSize
+          state.syncedFileMtimeMs = truncatedMtime
+          stateDirty = true
+        }
+      }
+
       if (appended > 0 || stateDirty) {
         this.sidecar.upsertLiveSubagentChild({
           ...freshRecord,
@@ -1208,7 +1237,6 @@ export class AntigravityLiveSubagentWriter {
         })
       }
 
-      const shouldRun = (state.turnOpen || sawPendingStep || opts.forceRunning === true) && !stale
       this.setExternalRunning(freshRecord.dshChildSessionId, shouldRun)
 
       if (opts.isBootstrap === true && !shouldRun) {

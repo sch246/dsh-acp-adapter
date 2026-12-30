@@ -1,10 +1,11 @@
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AntigravityLiveSubagentWriter } from '../../../src/host/subagent/antigravity-live-writer.ts'
 import { AntigravityMainTranscriptSync } from '../../../src/host/subagent/antigravity-main-sync.ts'
-import { SafeJsonlTailer } from '../../../src/host/subagent/antigravity-watcher.ts'
+import { AntigravitySubagentTracker, SafeJsonlTailer } from '../../../src/host/subagent/antigravity-watcher.ts'
+import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
 import { resolveAgyTranscriptPath } from '../../../src/runtime/process/agy-transcript-path.ts'
 
 const tempDirs: string[] = []
@@ -150,6 +151,50 @@ describe('SafeJsonlTailer', () => {
     await writeFile(blockerFile, 'file')
     expect(tailer.hasFileChanged()).toBe(false)
     expect(warnings.filter((w) => w.includes('failed to stat transcript'))).toHaveLength(2)
+  })
+
+  it('evicts cached records while retaining file stat and reloads complete history on subsequent edits', async () => {
+    const dir = await makeTempDir('dsh-agy-tailer-evict-')
+    const filePath = join(dir, 'transcript.jsonl')
+    const fullPath = join(dir, 'transcript_full.jsonl')
+    await writeFile(
+      filePath,
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'short', truncated_fields: ['content'] }) + '\n',
+      'utf8',
+    )
+    await writeFile(fullPath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'full-body' }) + '\n', 'utf8')
+
+    const tailer = new SafeJsonlTailer(filePath, fullPath)
+    const first = tailer.poll()
+    expect(first.changed).toBe(true)
+    expect(first.records[0]?.obj).toMatchObject({ content: 'full-body' })
+    expect(tailer.hasCachedRecords()).toBe(true)
+    expect(tailer.hasFileChanged()).toBe(false)
+
+    // Evicting memory drops cached records while keeping file stat so unchanged files do not re-poll.
+    tailer.evictMemoryCache()
+    expect(tailer.hasCachedRecords()).toBe(false)
+    expect(tailer.hasFileChanged()).toBe(false)
+
+    // Appending a new step triggers hasFileChanged() and reloads complete history from offset 0.
+    await appendFile(
+      filePath,
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'reply' }) + '\n',
+      'utf8',
+    )
+    expect(tailer.hasFileChanged()).toBe(true)
+    const reloaded = tailer.poll()
+    expect(reloaded.changed).toBe(true)
+    expect(reloaded.records).toHaveLength(2)
+    expect(reloaded.records[0]?.obj).toMatchObject({ step_index: 0, content: 'full-body' })
+    expect(reloaded.records[1]?.obj).toMatchObject({ step_index: 1, content: 'reply' })
+
+    // Priming stat on a cold tailer avoids reading until the file actually mutates.
+    const st = await stat(filePath)
+    const cold = new SafeJsonlTailer(filePath, fullPath)
+    cold.primeObservedStat({ inode: st.ino, size: st.size, mtimeMs: st.mtimeMs })
+    expect(cold.hasCachedRecords()).toBe(false)
+    expect(cold.hasFileChanged()).toBe(false)
   })
 })
 
@@ -321,5 +366,104 @@ describe('AntigravityMainTranscriptSync', () => {
     expect(((extAssts[0]!.data as { message: { content: Array<{ text: string }> } }).message.content[0]!.text)).toBe(
       '外部终端的回答',
     )
+  })
+
+  it('skips polling and evicts tailer cache for sessions that are not mounted in sessionStore', async () => {
+    const brainRoot = await makeTempDir('dsh-agy-main-unmounted-')
+    const acpId = '33333333-4444-5555-6666-777777777777'
+    const dshId = 'dsh-main-unmounted'
+    const transcriptPath = resolveAgyTranscriptPath(acpId, brainRoot)!
+    await mkdir(dirname(transcriptPath), { recursive: true })
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 1, type: 'CHECKPOINT', status: 'DONE', content: 'cp' }) + '\n',
+      'utf8',
+    )
+
+    let mounted = true
+    const events: Array<{ type: string; seq: number; data: unknown }> = []
+    const fakeSession = {
+      append(type: string, data: unknown) {
+        events.push({ type, seq: events.length + 1, data })
+      },
+      snapshotEvents() {
+        return events
+      },
+    }
+    const sync = new AntigravityMainTranscriptSync({
+      sidecar: {
+        readAgyMainSyncState: () => undefined,
+        writeAgyMainSyncState: () => undefined,
+      } as never,
+      sessions: { get: () => (mounted ? (fakeSession as never) : undefined), flush: async () => undefined },
+      brainRoot,
+      profileId: 'antigravity',
+    })
+
+    await sync.syncSession(dshId, acpId, { syncFromStart: true })
+    const watchedMap = (sync as unknown as { watched: Map<string, { tailer: SafeJsonlTailer }> }).watched
+    expect(watchedMap.get(dshId)?.tailer.hasCachedRecords()).toBe(true)
+
+    // Once session detaches from memory, pollAll evicts its tailer cache and does not re-read.
+    mounted = false
+    await sync.pollAll()
+    expect(watchedMap.get(dshId)?.tailer.hasCachedRecords()).toBe(false)
+    sync.dispose()
+  })
+})
+
+describe('AntigravitySubagentTracker cold bootstrap checkpoint', () => {
+  it('skips re-reading settled historical child transcripts whose file stat matches persisted checkpoint', async () => {
+    const brainRoot = await makeTempDir('dsh-agy-cold-brain-')
+    const sidecarRoot = await makeTempDir('dsh-agy-cold-sidecar-')
+    const vendorId = '44444444-5555-6666-7777-888888888888'
+    const transcriptPath = resolveAgyTranscriptPath(vendorId, brainRoot)!
+    await mkdir(dirname(transcriptPath), { recursive: true })
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'done' }) + '\n',
+      'utf8',
+    )
+    const st = await stat(transcriptPath)
+    const sidecar = createAcpSidecar({ root: sidecarRoot })
+    try {
+      sidecar.upsertLiveSubagentChild({
+        vendorChildId: vendorId,
+        dshChildSessionId: 'session-cold-child-1',
+        parentDshSessionId: 'session-cold-parent-1',
+        rootAcpSessionId: '55555555-6666-7777-8888-999999999999',
+        profileId: 'antigravity',
+        profileKind: 'antigravity',
+        label: 'Cold Child',
+        transcriptPath,
+        state: {
+          committedStepIndex: 0,
+          turn: 1,
+          step: 1,
+          turnOpen: false,
+          stepOpen: false,
+          pendingCalls: [],
+          adoptedLegacyPrefix: false,
+          catalogPublished: true,
+          lastActiveAt: Date.now() - 3_600_000,
+          lastStepErrored: false,
+          syncedFileInode: st.ino,
+          syncedFileSize: st.size,
+          syncedFileMtimeMs: Math.trunc(st.mtimeMs),
+        },
+      })
+      const syncSteps = vi.fn(async () => ({ appended: 0, turnOpen: false, running: false }))
+      const tracker = new AntigravitySubagentTracker({
+        sidecar,
+        profileId: 'antigravity',
+        liveWriter: { syncSteps } as never,
+        brainRoot,
+      })
+      await tracker.bootstrapFromSidecar()
+      expect(syncSteps).not.toHaveBeenCalled()
+      tracker.dispose()
+    } finally {
+      await sidecar.dispose()
+    }
   })
 })

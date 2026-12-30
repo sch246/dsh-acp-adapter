@@ -948,12 +948,14 @@ export class AntigravityMainTranscriptSync {
   async bootstrapFromSidecar(): Promise<void> {
     if (this.disposed || !this.sidecar) return
     try {
+      const store = this.sessionStore()
       const bindings = (await this.sidecar.listBindings?.()) ?? []
       for (const entry of bindings) {
         const binding = entry?.binding
         if (!binding || binding.provider !== `acp-${this.profileId}`) continue
         if (typeof binding.agentSessionId !== 'string' || !UUID_RE.test(binding.agentSessionId)) continue
         this.watchSession(entry.dshSessionId, binding.agentSessionId)
+        if (store === undefined || store.get(SessionId(entry.dshSessionId)) === undefined) continue
         await this.syncSession(entry.dshSessionId, binding.agentSessionId).catch((error: unknown) => {
           this.log?.(
             `dsh-acp: antigravity main sync bootstrap failed for ${entry.dshSessionId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -984,9 +986,14 @@ export class AntigravityMainTranscriptSync {
     if (this.disposed || this.polling) return
     this.polling = true
     try {
+      const store = this.sessionStore()
       for (const [dshSessionId, entry] of [...this.watched.entries()]) {
         if (this.disposed) break
         if (this.isBlockedByDshTurn(dshSessionId)) continue
+        if (store === undefined || store.get(SessionId(dshSessionId)) === undefined) {
+          entry.tailer.evictMemoryCache()
+          continue
+        }
         if (!entry.tailer.hasFileChanged()) continue
         await this.syncSession(dshSessionId, entry.acpSessionId).catch((error: unknown) => {
           this.log?.(
@@ -1015,6 +1022,9 @@ export class AntigravityMainTranscriptSync {
     this.pendingSettleTimers.clear()
     this.dshTurnLeases.clear()
     this.finishingLeases.clear()
+    for (const entry of this.watched.values()) {
+      entry.tailer.evictMemoryCache()
+    }
     this.watched.clear()
     this.queues.clear()
   }
