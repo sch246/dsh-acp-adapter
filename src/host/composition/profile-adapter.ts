@@ -89,9 +89,11 @@ import {
 import {
   ManagedModelTurnObservation,
   assertManagedModelImageInput,
+  classifyNamedBindingModelContinuation,
   clearManagedModelDeliveryFailure,
-  lastConfirmedBindingModel,
+  promoteLegacyBindingModelConfirmation,
   readManagedModelFeedback,
+  type NamedBindingModelContinuationKind,
 } from './managed-model-feedback.ts'
 import { firstTurnOptionsSchema } from '../../domain/session/first-turn-options.ts'
 import {
@@ -221,7 +223,12 @@ interface AcpLocalSettlementSink {
     sessionId: string,
     session: SessionLike | undefined,
     target: BindingSettlementCommit,
+    managedGuard?: { readonly model: string; readonly outcome: 'ambiguous' | 'failed' },
   ): Promise<AcpBindingData | undefined>
+  recordManagedModelOutcome(
+    sessionId: string,
+    write: (sidecar: Pick<AcpSidecar, 'recordManagedModelTurn' | 'recordManagedModelInterruption'>) => Promise<void>,
+  ): Promise<void>
 }
 
 type AcpAttachmentStore = Pick<AttachmentStore, 'readImage' | 'imageLimits'> &
@@ -3002,23 +3009,63 @@ export class AcpProfileAdapter extends LlmAdapter {
           if (!pendingAutomaticFailure) {
             if (!managedRoute) {
               const bound = self.runtimeBindings.get(runtime)
-              if (
-                verifiedNamed &&
-                (!bound ||
+              const expectedSnapshotFingerprint = profileLaunchIdentityHash(self.profileId, profile)
+              let continuationKind: NamedBindingModelContinuationKind | undefined
+              if (verifiedNamed) {
+                const invalidBinding =
+                  !bound ||
                   bound.agentSessionId !== runtime.acpSessionId ||
-                  !sameSwitchableAgent(bound.agent.name, runtime.agentInfo?.name, profile) ||
-                  (bound.committedPromptOrdinal > 0 &&
-                    acpModelConfigOption(runtime.configOptions)?.currentValue !== selection.value &&
-                    (!confirmedSwitch?.matches(
+                  !sameSwitchableAgent(bound.agent.name, runtime.agentInfo?.name, profile)
+                let continuationRejected = false
+                if (
+                  !invalidBinding &&
+                  bound.committedPromptOrdinal > 0 &&
+                  acpModelConfigOption(runtime.configOptions)?.currentValue !== selection.value
+                ) {
+                  if (
+                    !confirmedSwitch?.matches(
                       session?.identity ?? session,
                       admissionProof,
                       modeIntentBindingKey(bound),
                       options,
-                    ) ||
-                      (confirmedSwitch.kind === 'continuation' &&
-                        !(await lastConfirmedBindingModel(durableSidecar, sessionKey, bound, selection.value))))))
-              )
-                throw managedModelUnavailable()
+                    )
+                  ) {
+                    continuationRejected = true
+                  } else if (confirmedSwitch.kind === 'continuation') {
+                    continuationKind = await classifyNamedBindingModelContinuation(
+                      durableSidecar,
+                      sessionKey,
+                      bound,
+                      selection.value,
+                      expectedSnapshotFingerprint,
+                    )
+                    if (continuationKind === 'none') continuationRejected = true
+                  }
+                }
+                if (invalidBinding || continuationRejected) {
+                  const zh = self.resolveQuestions?.(sessionKey)?.locale?.toLowerCase().startsWith('zh')
+                  throw LlmError.fromFailure({
+                    code: 'ACP_MODEL_SWITCH_UNAVAILABLE',
+                    message: zh
+                      ? '无法确认原 ACP 会话的模型状态，消息尚未发送。请检查连接、重新选择模型，或新建会话后重试。'
+                      : 'Your message was not sent because the original ACP session model could not be verified. Check the connection, reselect the model, or start a new session.',
+                  })
+                }
+                if (bound && bound.committedPromptOrdinal > 0) {
+                  const resolvedKind =
+                    continuationKind ??
+                    (await classifyNamedBindingModelContinuation(
+                      durableSidecar,
+                      sessionKey,
+                      bound,
+                      selection.value,
+                      expectedSnapshotFingerprint,
+                    ))
+                  if (resolvedKind === 'legacy') {
+                    await promoteLegacyBindingModelConfirmation(durableSidecar, sessionKey, bound, selection.value)
+                  }
+                }
+              }
               await self.convergeConfig(runtime, options)
               if (selection.kind === 'declared-model' && 'configOptions' in runtime) {
                 const sessionId = runtime.acpSessionId
@@ -3184,7 +3231,42 @@ export class AcpProfileAdapter extends LlmAdapter {
         }
         let localSettlementTask: ((sink: AcpLocalSettlementSink) => Promise<void>) | undefined
         let committedBindingAfterSettle: AcpBindingData | undefined
-        const settleKnownRemoteTerminal = (): Promise<AcpBindingData | undefined> => {
+        let managedModelOutcomeRecorded = false
+        let settleManagedFailure = false
+        let managedTurn: ManagedModelTurnObservation | undefined
+        const recordManagedModelFailureViaSettlement = async (
+          binding: AcpBindingData | undefined,
+        ): Promise<void> => {
+          // Always flip `settleManagedFailure` first so an in-flight/retrying
+          // `localSettlementTask` writes the atomic `'failed'` guard together with
+          // `refreshBindingHead` even if `binding` has not been produced yet.
+          settleManagedFailure = true
+          if (managedModelOutcomeRecorded || !managedTurn || binding === undefined) return
+          const turnObs = managedTurn
+          try {
+            await self.continuity.settlements.settle<AcpLocalSettlementSink>(
+              sessionKey,
+              `${dispatchKey}:managed-model`,
+              async (sink) => {
+                await sink.recordManagedModelOutcome(sessionKey, (sidecar) =>
+                  turnObs.recordFailure(sidecar, sessionKey, binding),
+                )
+              },
+              self,
+              () => self.controlsChanged?.(sessionKey),
+              self.settlementSink,
+              self.profileId,
+            )
+            managedModelOutcomeRecorded = true
+            self.controlsChanged?.(sessionKey)
+          } catch {
+            self.log?.('Failed to save the ACP model response failure')
+          }
+        }
+        const settleKnownRemoteTerminal = (
+          managedOutcome?: 'failed',
+        ): Promise<AcpBindingData | undefined> => {
+          if (managedOutcome === 'failed') settleManagedFailure = true
           if (localSettlementTask === undefined) {
             const dshCommittedSeq = Math.max(
               Math.max((session?.seq ?? 0) - 1, 0),
@@ -3251,8 +3333,37 @@ export class AcpProfileAdapter extends LlmAdapter {
                 runtimeSnapshotPersisted = true
               }
               if (!bindingHeadRefreshed && bindingCommit !== undefined) {
-                committedBindingAfterSettle = await sink.refreshBindingHead(sessionKey, session, bindingCommit)
+                const provisionalModel = managedTurn?.provisionalModel()
+                const managedGuard =
+                  provisionalModel !== undefined
+                    ? {
+                        model: provisionalModel,
+                        outcome: (settleManagedFailure ? 'failed' : 'ambiguous') as 'ambiguous' | 'failed',
+                      }
+                    : undefined
+                committedBindingAfterSettle = await sink.refreshBindingHead(
+                  sessionKey,
+                  session,
+                  bindingCommit,
+                  managedGuard,
+                )
                 bindingHeadRefreshed = true
+                if (managedGuard?.outcome === 'failed') {
+                  managedModelOutcomeRecorded = true
+                }
+              }
+              if (
+                !managedModelOutcomeRecorded &&
+                settleManagedFailure &&
+                managedTurn !== undefined &&
+                committedBindingAfterSettle !== undefined
+              ) {
+                const turnObs = managedTurn
+                const binding = committedBindingAfterSettle
+                await sink.recordManagedModelOutcome(sessionKey, (sidecar) =>
+                  turnObs.recordFailure(sidecar, sessionKey, binding),
+                )
+                managedModelOutcomeRecorded = true
               }
               if (firstTurnDraft) {
                 const current = session?.facts
@@ -3533,7 +3644,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         const nonNegInt = (v: unknown): number | undefined =>
           typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined
         let latestUsageUpdate: { readonly used: number; readonly size?: number } | undefined
-        const managedTurn = managedDispatch
+        managedTurn = managedDispatch
           ? new ManagedModelTurnObservation(managedDispatch.target, managedDispatch.binding.agentSessionId)
           : undefined
         const onUpdate = (notification: AcpSessionNotification): void => {
@@ -4082,8 +4193,10 @@ export class AcpProfileAdapter extends LlmAdapter {
             throw error
           }
         }
-        const settleKnownRemoteTerminalAndWait = async (): Promise<AcpBindingData | undefined> => {
-          const settling = settleKnownRemoteTerminal()
+        const settleKnownRemoteTerminalAndWait = async (
+          managedOutcome?: 'failed',
+        ): Promise<AcpBindingData | undefined> => {
+          const settling = settleKnownRemoteTerminal(managedOutcome)
           try {
             // Let the first short, foreground local batch finish even when the
             // remote prompt was cancelled. Only a retained background retry is
@@ -4464,21 +4577,38 @@ export class AcpProfileAdapter extends LlmAdapter {
             // DSH usage requires per-attempt, disjoint input/cache buckets. Keep
             // native accounting absent until that translation is provable;
             // Agent context occupancy remains available through usage_update.
-            const cancelledModel =
-              response.stopReason === 'cancelled' && runtime.cancelledSessionRefreshPending === true
-            if (
-              managedTurn &&
-              committedBinding &&
-              (cancelledModel || (response.stopReason === 'end_turn' && finalReason.kind === 'stop'))
-            ) {
+            const settledCompleted = response.stopReason === 'end_turn' && finalReason.kind === 'stop'
+            const settledInterrupted =
+              !settledCompleted &&
+              (response.stopReason === 'cancelled' ||
+                response.stopReason === 'max_tokens' ||
+                response.stopReason === 'max_turn_requests' ||
+                response.stopReason === 'refusal' ||
+                response.stopReason === 'end_turn')
+            if (managedTurn && committedBinding) {
+              const turnObs = managedTurn
+              const binding = committedBinding
+              const confirmedModel = acpModelConfigOption(runtime.configOptions)?.currentValue
+              const outcome: 'completed' | 'cancelled' | 'failed' = settledCompleted
+                ? 'completed'
+                : settledInterrupted
+                  ? 'cancelled'
+                  : 'failed'
               try {
-                await managedTurn.commit(
-                  durableSidecar,
+                await self.continuity.settlements.settle<AcpLocalSettlementSink>(
                   sessionKey,
-                  committedBinding,
-                  acpModelConfigOption(runtime.configOptions)?.currentValue,
-                  cancelledModel ? 'cancelled' : 'completed',
+                  `${dispatchKey}:managed-model`,
+                  async (sink) => {
+                    await sink.recordManagedModelOutcome(sessionKey, (sidecar) =>
+                      turnObs.commit(sidecar, sessionKey, binding, confirmedModel, outcome),
+                    )
+                  },
+                  self,
+                  () => self.controlsChanged?.(sessionKey),
+                  self.settlementSink,
+                  self.profileId,
                 )
+                managedModelOutcomeRecorded = true
                 self.controlsChanged?.(sessionKey)
               } catch {
                 self.log?.('Failed to save the confirmed ACP model for this session')
@@ -4615,23 +4745,26 @@ export class AcpProfileAdapter extends LlmAdapter {
               // Even if response projection failed before the first settle
               // call, this confirmed remote terminal still needs a retained
               // local task. Start/retain it without making Stop wait for I/O.
-              if (localSettlementTask === undefined) void settleKnownRemoteTerminal().catch(() => undefined)
+              if (localSettlementTask === undefined) void settleKnownRemoteTerminal('failed').catch(() => undefined)
+              else void recordManagedModelFailureViaSettlement(committedBindingAfterSettle)
               retainHealthyRuntimeAfterNotDispatched = true
               failure = abortReason(terminalSettlementSignal)
               return
             }
             let localSettlementFailure: unknown = isAcpLocalSettlementError(error) ? error : undefined
             try {
-              if (localSettlementFailure === undefined) await settleKnownRemoteTerminalAndWait()
+              if (localSettlementFailure === undefined) await settleKnownRemoteTerminalAndWait('failed')
               else {
                 await waitForKnownTerminalSettlement()
                 localSettlementFailure = undefined
               }
+              await recordManagedModelFailureViaSettlement(committedBindingAfterSettle)
             } catch (settlementError) {
               localSettlementFailure = settlementError
             }
             if (terminalSettlementSignal.aborted) {
-              if (localSettlementTask === undefined) void settleKnownRemoteTerminal().catch(() => undefined)
+              if (localSettlementTask === undefined) void settleKnownRemoteTerminal('failed').catch(() => undefined)
+              else void recordManagedModelFailureViaSettlement(committedBindingAfterSettle)
               retainHealthyRuntimeAfterNotDispatched = true
               failure = abortReason(terminalSettlementSignal)
               return
@@ -4713,7 +4846,7 @@ export class AcpProfileAdapter extends LlmAdapter {
               return
             }
             try {
-              await settleKnownRemoteTerminal()
+              await settleKnownRemoteTerminal('failed')
               retainHealthyRuntimeAfterNotDispatched = true
               failure = LlmError.fromFailure(
                 {
@@ -4795,7 +4928,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           const authenticationRequired = error instanceof AcpClientError && error.kind === 'auth_required'
           if (settlementFailure?.code === 'ACP_HOST_TOOL_NOT_DISPATCHED') {
             try {
-              await settleKnownRemoteTerminal()
+              await settleKnownRemoteTerminal('failed')
               retainHealthyRuntimeAfterNotDispatched = true
               failure = LlmError.fromFailure(
                 {
@@ -4835,14 +4968,11 @@ export class AcpProfileAdapter extends LlmAdapter {
             error.cause.code !== -32800
           ) {
             try {
-              const committedBinding = await settleKnownRemoteTerminal()
-              if (managedTurn && committedBinding) {
-                try {
-                  await managedTurn.recordFailure(durableSidecar, sessionKey, committedBinding)
-                  self.controlsChanged?.(sessionKey)
-                } catch {
-                  self.log?.('Failed to save the ACP model response failure')
-                }
+              const committedBinding = await settleKnownRemoteTerminal('failed')
+              if (!managedModelOutcomeRecorded && managedTurn && committedBinding) {
+                await recordManagedModelFailureViaSettlement(committedBinding)
+              } else if (managedModelOutcomeRecorded) {
+                self.controlsChanged?.(sessionKey)
               }
               retainHealthyRuntimeAfterNotDispatched = true
               // DSH shows the message verbatim. The typed cause and the ACP trace retain the RPC details.
@@ -5077,6 +5207,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     sessionId: string,
     session: SessionLike | undefined,
     settlementTarget?: BindingSettlementCommit,
+    managedGuard?: { readonly model: string; readonly outcome: 'ambiguous' | 'failed' },
   ): Promise<AcpBindingData | undefined> {
     if (this.sidecar === undefined) {
       if (settlementTarget !== undefined) throw new Error('ACP sidecar is unavailable for terminal binding commit')
@@ -5097,14 +5228,38 @@ export class AcpProfileAdapter extends LlmAdapter {
         (binding.bindingEpoch ?? binding.generation) === settlementTarget.bindingEpoch
       if (!identityMatches) throw new Error('ACP binding identity changed before terminal settlement')
       const ordinal = binding.committedPromptOrdinal ?? 0
+      const buildGuard = (targetBinding: AcpBindingData) =>
+        managedGuard !== undefined && targetBinding.committedPromptOrdinal > 0
+          ? {
+              bindingKey: acpCanonicalHash16(modeIntentBindingKey(targetBinding)),
+              model: managedGuard.model,
+              ordinal: targetBinding.committedPromptOrdinal,
+              outcome: managedGuard.outcome,
+            }
+          : undefined
       if (ordinal === settlementTarget.targetPromptOrdinal) {
         if (binding.dshCommittedSeq < settlementTarget.dshCommittedSeq) {
           const repaired: AcpBindingData = {
             ...binding,
             dshCommittedSeq: settlementTarget.dshCommittedSeq,
           }
-          await this.sidecar.append(sessionId as never, { kind: 'binding', data: repaired })
+          const guard = buildGuard(repaired)
+          if (this.sidecar.commitBindingWithManagedGuard) {
+            await this.sidecar.commitBindingWithManagedGuard(sessionId as never, repaired, guard)
+          } else {
+            await this.sidecar.append(sessionId as never, { kind: 'binding', data: repaired })
+          }
           return repaired
+        }
+        const guard = buildGuard(binding)
+        if (guard !== undefined) {
+          await this.sidecar.recordManagedModelInterruption(
+            sessionId as never,
+            guard.bindingKey,
+            guard.model,
+            guard.ordinal,
+            guard.outcome,
+          )
         }
         return binding
       }
@@ -5115,7 +5270,12 @@ export class AcpProfileAdapter extends LlmAdapter {
         dshCommittedSeq: Math.max(binding.dshCommittedSeq, settlementTarget.dshCommittedSeq),
         committedPromptOrdinal: settlementTarget.targetPromptOrdinal,
       }
-      await this.sidecar.append(sessionId as never, { kind: 'binding', data: next })
+      const guard = buildGuard(next)
+      if (this.sidecar.commitBindingWithManagedGuard) {
+        await this.sidecar.commitBindingWithManagedGuard(sessionId as never, next, guard)
+      } else {
+        await this.sidecar.append(sessionId as never, { kind: 'binding', data: next })
+      }
       return next
     }
     const head = Math.max((session?.seq ?? 0) - 1, current.binding.dshCommittedSeq)
@@ -5202,10 +5362,16 @@ export class AcpProfileAdapter extends LlmAdapter {
             throw new Error('ACP sidecar is unavailable for terminal snapshot persistence')
           await this.sidecar.writeOptionSnapshot(sessionId as never, snapshot)
         }),
-      refreshBindingHead: (sessionId, session, target) =>
+      refreshBindingHead: (sessionId, session, target, managedGuard) =>
         this.withSettlementLease('refreshBindingHead', sessionId, () =>
-          this.refreshBindingHead(sessionId, session, target),
+          this.refreshBindingHead(sessionId, session, target, managedGuard),
         ),
+      recordManagedModelOutcome: (sessionId, write) =>
+        this.withSettlementLease('recordManagedModelOutcome', sessionId, async () => {
+          if (this.sidecar === undefined)
+            throw new Error('ACP sidecar is unavailable for managed model receipt persistence')
+          await write(this.sidecar)
+        }),
     }
   }
 

@@ -2,6 +2,8 @@ import type * as acp from '@agentclientprotocol/sdk'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { openCodeInlineModelFacts } from '../../agents/opencode.ts'
+import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
+import { acpModelSelection } from '../../contract/model-selection.ts'
 import type { AcpContextUsageView } from '../../contract/remote.ts'
 import type { AcpStubAgentConfig } from '../../domain/session/agent-config.ts'
 import { acpLaunchFingerprint, acpLaunchFingerprintsCompatible } from '../../domain/session/launch-fingerprint.ts'
@@ -20,10 +22,21 @@ type Usage = Pick<AcpContextUsageView, 'used' | 'size' | 'cost'>
  * A model change within a turn makes its attribution ambiguous. */
 export class ManagedModelTurnObservation {
   private usage: Usage | undefined
+  private readonly initialModel: string | undefined
   constructor(
     private model: string | undefined,
     private readonly sessionId: string | undefined,
-  ) {}
+  ) {
+    this.initialModel = model
+  }
+
+  /**
+   * Model id used to anchor a conservative atomic guard persisted together with
+   * the binding head advance before final outcome settlement finishes.
+   */
+  provisionalModel(): string | undefined {
+    return this.model ?? this.initialModel
+  }
 
   observe(notification: AcpSessionNotification, model: string | undefined): void {
     if (notification.sessionId !== this.sessionId) return
@@ -56,10 +69,38 @@ export class ManagedModelTurnObservation {
     sessionId: string,
     binding: AcpBindingData,
     confirmedModel: string | undefined,
-    outcome: 'completed' | 'cancelled' = 'completed',
+    outcome: 'completed' | 'cancelled' | 'failed' = 'completed',
   ): Promise<void> {
-    if (!this.model || this.model !== confirmedModel || binding.agentSessionId !== this.sessionId) return
+    if (binding.agentSessionId !== this.sessionId || binding.committedPromptOrdinal <= 0) return
     const key = acpCanonicalHash16(modeIntentBindingKey(binding))
+    if (outcome === 'failed') {
+      const model = this.model ?? this.initialModel ?? confirmedModel
+      if (!model) return
+      await store.recordManagedModelInterruption(
+        SessionId(sessionId),
+        key,
+        model,
+        binding.committedPromptOrdinal,
+        'failed',
+      )
+      return
+    }
+    if (!this.model || this.model !== confirmedModel) {
+      // Model attribution drifted mid-turn or disagreed at settlement. Persist an
+      // explicit ambiguous marker at this ordinal so legacy fallback never mistakes
+      // this settled turn for a pre-receipt binding, without falsely reporting a
+      // delivery failure.
+      const model = this.initialModel ?? confirmedModel
+      if (!model) return
+      await store.recordManagedModelInterruption(
+        SessionId(sessionId),
+        key,
+        model,
+        binding.committedPromptOrdinal,
+        'ambiguous',
+      )
+      return
+    }
     if (outcome === 'cancelled') {
       await store.recordManagedModelInterruption(
         SessionId(sessionId),
@@ -85,11 +126,12 @@ export class ManagedModelTurnObservation {
     sessionId: string,
     binding: AcpBindingData,
   ): Promise<void> {
-    if (!this.model || binding.agentSessionId !== this.sessionId) return
+    const model = this.model ?? this.initialModel
+    if (!model || binding.agentSessionId !== this.sessionId || binding.committedPromptOrdinal <= 0) return
     await store.recordManagedModelInterruption(
       SessionId(sessionId),
       acpCanonicalHash16(modeIntentBindingKey(binding)),
-      this.model,
+      model,
       binding.committedPromptOrdinal,
       'failed',
     )
@@ -145,9 +187,128 @@ export async function lastConfirmedBindingModel(
     atHead.length === 1 &&
     atHead[0]?.model === target &&
     !turns.some(
-      (turn) => Math.max(turn.ordinal, turn.cancelledOrdinal ?? 0) > head || (turn.failureOrdinal ?? 0) >= head,
+      (turn) =>
+        Math.max(turn.ordinal, turn.cancelledOrdinal ?? 0) > head ||
+        (turn.failureOrdinal ?? 0) >= head ||
+        (turn.rawFailureOrdinal ?? 0) >= head ||
+        (turn.ambiguousOrdinal ?? 0) >= head,
     ) &&
     !(await store.hasUncertainDispatch(id))
+  )
+}
+
+export type NamedBindingModelContinuationKind = 'receipt' | 'legacy' | 'none'
+
+/**
+ * Classify whether a named-model continuation on a cold-resumed connection whose
+ * default differs from `target` is backed by:
+ * - `'receipt'`: an exact `managed_model_turns` receipt at `binding.committedPromptOrdinal`
+ * - `'legacy'`: durable sidecar corroboration (`option_snapshots` + latest settled
+ *   `dispatch_ledger` row) for a pre-receipt binding with zero failures, zero
+ *   ambiguous attributions, zero uncertain dispatches, and matching timestamps/fingerprint
+ * - `'none'`: fail closed.
+ */
+export async function classifyNamedBindingModelContinuation(
+  store: Pick<
+    AcpSidecar,
+    | 'readManagedModelTurns'
+    | 'hasUncertainDispatch'
+    | 'readOptionSnapshot'
+    | 'readLatestDispatch'
+    | 'readManagedModelIntent'
+  >,
+  sessionId: string,
+  binding: AcpBindingData,
+  target: string,
+  expectedSnapshotFingerprint?: string,
+): Promise<NamedBindingModelContinuationKind> {
+  if (await lastConfirmedBindingModel(store, sessionId, binding, target)) return 'receipt'
+  const head = binding.committedPromptOrdinal
+  if (head <= 0) return 'none'
+  const id = SessionId(sessionId)
+  if (await store.hasUncertainDispatch(id)) return 'none'
+  const bindingKey = modeIntentBindingKey(binding)
+  const turns = await store.readManagedModelTurns(id, acpCanonicalHash16(bindingKey))
+  // If any receipt, failure (even acknowledged), or ambiguous-attribution marker
+  // exists at or past `head`, `lastConfirmedBindingModel` above is authoritative
+  // and must fail closed.
+  if (
+    turns.some(
+      (turn) =>
+        turn.ordinal === head ||
+        turn.cancelledOrdinal === head ||
+        Math.max(turn.ordinal, turn.cancelledOrdinal ?? 0) > head ||
+        (turn.failureOrdinal ?? 0) >= head ||
+        (turn.rawFailureOrdinal ?? 0) >= head ||
+        (turn.ambiguousOrdinal ?? 0) >= head,
+    )
+  )
+    return 'none'
+  const intent = await store.readManagedModelIntent(id)
+  if (intent?.bindingKey === bindingKey && intent.confirmed && intent.target !== target) return 'none'
+  const snapshot = await store.readOptionSnapshot(id)
+  if (snapshot === undefined || snapshot.updatedAt < binding.establishedAt) return 'none'
+  if (expectedSnapshotFingerprint !== undefined && snapshot.fingerprint !== expectedSnapshotFingerprint) return 'none'
+  const snapshotModel = snapshot.options.find(
+    (option) => normalizeAcpConfigOptionKey(option.category ?? '') === 'model',
+  )?.value
+  if (snapshotModel !== target) return 'none'
+  const latestDispatch = await store.readLatestDispatch(id)
+  if (
+    latestDispatch === undefined ||
+    latestDispatch.state !== 'settled' ||
+    latestDispatch.provider !== binding.provider ||
+    latestDispatch.provenanceCorrupt === true
+  )
+    return 'none'
+  const dispatchSelection = acpModelSelection(latestDispatch.model)
+  if (dispatchSelection.kind !== 'declared-model' || dispatchSelection.value !== target) return 'none'
+  if (
+    latestDispatch.provenance?.confirmedAgentModel !== undefined &&
+    latestDispatch.provenance.confirmedAgentModel !== target
+  )
+    return 'none'
+  const dispatchTime = latestDispatch.settledAt ?? latestDispatch.createdAt
+  if (dispatchTime < binding.establishedAt) return 'none'
+  return 'legacy'
+}
+
+export async function canContinueNamedBindingModel(
+  store: Pick<
+    AcpSidecar,
+    | 'readManagedModelTurns'
+    | 'hasUncertainDispatch'
+    | 'readOptionSnapshot'
+    | 'readLatestDispatch'
+    | 'readManagedModelIntent'
+  >,
+  sessionId: string,
+  binding: AcpBindingData,
+  target: string,
+  expectedSnapshotFingerprint?: string,
+): Promise<boolean> {
+  return (await classifyNamedBindingModelContinuation(store, sessionId, binding, target, expectedSnapshotFingerprint)) !== 'none'
+}
+
+/**
+ * Promote a verified legacy binding continuation into a durable `managed_model_turns`
+ * receipt at `binding.committedPromptOrdinal` before a new dispatch clears the prior
+ * `dispatch_ledger` row. Uses `cancelled_ordinal` so continuation survives a
+ * pre-dispatch abort without fabricating `lastSuccessfulModel` or context usage.
+ */
+export async function promoteLegacyBindingModelConfirmation(
+  store: Pick<AcpSidecar, 'recordManagedModelInterruption'>,
+  sessionId: string,
+  binding: AcpBindingData,
+  target: string,
+): Promise<void> {
+  if (binding.committedPromptOrdinal <= 0) return
+  await store.recordManagedModelInterruption(
+    SessionId(sessionId),
+    acpCanonicalHash16(modeIntentBindingKey(binding)),
+    target,
+    binding.committedPromptOrdinal,
+    'cancelled',
   )
 }
 
