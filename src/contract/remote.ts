@@ -628,3 +628,96 @@ export interface AcpTeamMemberModelsView {
   /** Only restoring currentModel is supported after this member has started. */
   readonly unavailableReason?: 'model-switch'
 }
+
+export type AcpCheckpointStrategy = 'every-turn-persistent' | 'windowed' | 'disabled'
+
+export interface AcpCheckpointPolicy {
+  readonly strategy: AcpCheckpointStrategy
+  /** Active only when strategy === 'windowed' (default 16). */
+  readonly maxPerSession: number
+  /** Protected recent checkpoints in 'windowed' mode (default 6). */
+  readonly recentDenseCount: number
+  /** Optional TTL in ms when strategy === 'windowed' (0 or null = no TTL). */
+  readonly ttlMs: number | null
+}
+
+export interface AcpCheckpointPolicyPatch {
+  readonly strategy?: AcpCheckpointStrategy
+  readonly maxPerSession?: number
+  readonly recentDenseCount?: number
+  readonly ttlMs?: number | null
+}
+
+export interface AcpCheckpointRecordView {
+  readonly checkpointId: string
+  readonly dshSessionId: string
+  /** ContextOS assistant/turn placementId once anchored; null briefly before anchorTurnPlacement runs. */
+  readonly anchorPlacementId: string | null
+  /** 1-based turn ordinal on the branch when created, or monotonic sequence for fallback matching. */
+  readonly turnOrdinal: number
+  /** Assistant MessageId in DSH session if known, for deterministic fallback matching on legacy/pre-ContextOS turns. */
+  readonly assistantMessageId: string | null
+  readonly provider: string
+  readonly profileId: string
+  readonly createdAt: number
+}
+
+export interface AcpSessionCheckpointStateView {
+  /** True when the session's ACP route/peer supports checkpoint-backed editing & branching (e.g. Antigravity / fork-capable peer). */
+  readonly supported: boolean
+  readonly policy: AcpCheckpointPolicy
+  readonly checkpoints: readonly AcpCheckpointRecordView[]
+  /** Active branch tip bindings known to dshAcp (placementId -> bound). */
+  readonly boundTipPlacementIds: readonly string[]
+}
+
+export interface AcpCheckpointCapableRoutesView {
+  readonly providers: readonly string[]
+}
+
+export interface AcpAnchorTurnPlacementInput {
+  readonly sessionId: string
+  readonly placementId: string
+  readonly assistantMessageId?: string
+  readonly turnOrdinal?: number
+  readonly previousTipPlacementId?: string | null
+}
+
+export interface AcpAnchorTurnPlacementView {
+  readonly checkpoint?: AcpCheckpointRecordView
+  readonly boundTip: boolean
+}
+
+export interface AcpDeleteCheckpointInput {
+  readonly sessionId: string
+  readonly checkpointId: string
+}
+
+export interface AcpDeleteCheckpointView {
+  readonly deleted: boolean
+  readonly reclaimedSessionId?: string
+}
+
+export interface AcpPrepareCheckpointBranchInput {
+  readonly sessionId: string
+  readonly mode: 'replaceSubtree' | 'branch'
+  readonly anchorPlacementId: string | null
+  readonly checkpointId?: string | null
+  readonly reclaimPlacementIds?: readonly string[]
+}
+
+export interface AcpPrepareCheckpointBranchView {
+  readonly ok: true
+  readonly origin: 'blank' | 'checkpoint'
+  readonly reclaimedCount: number
+}
+
+export interface AcpSwitchBranchTipInput {
+  readonly sessionId: string
+  readonly tipPlacementId: string | null
+}
+
+export interface AcpSwitchBranchTipView {
+  readonly ok: boolean
+  readonly switched: boolean
+}

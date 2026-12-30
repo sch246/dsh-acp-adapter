@@ -1,6 +1,6 @@
 # Working on the ACP adapter
 
-This repository adapts external ACP Agents to DSH. DSH owns native input admission, tools and presentation; each Agent owns its model loop and native tools. Read [native reuse](docs/native-reuse.md) before changing that division. The compatibility target is the exact published DSH version in `package.json`; `reference/deepseek-harness` is a source scaffold, not a replacement dependency.
+This repository adapts external ACP Agents to DSH. DSH owns native input admission, tools and presentation; each Agent owns its model loop and native tools. Read [native reuse](docs/native-reuse.md) before changing that division, and [ADR-0001: ACP Turn Checkpoints and Reclamation](docs/decisions/0001-acp-turn-checkpoints-and-reclamation.md) before modifying checkpoint snapshots, immutable fork branching, or Antigravity conversation reclamation. The compatibility target is the exact published DSH version in `package.json`; `reference/deepseek-harness` is a source scaffold, not a replacement dependency.
 
 Prefer official features and logic when they preserve existing capabilities without adding user configuration, operations or migration work. For affected business domains, trace both the adapter and the pinned upstream's real producer/consumer paths before refactoring; identify maintenance removed, behavior retained, and native UI conflicts. Keep necessary ACP permissions, continuity and persistence adaptations when upstream semantics differ.
 

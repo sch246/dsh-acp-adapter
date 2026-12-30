@@ -69,6 +69,8 @@ import { isAgyPreToolUseCandidate } from '../../runtime/process/agy-pre-tool-use
 import { agyPreToolPolicy } from './agy-pre-tool-policy.ts'
 import { buildAcpSpawnPlan } from '../../domain/policy/sandbox.ts'
 import { effectiveRuntimeOf, retiredAgentReason } from '../../contract/agent-config.ts'
+import { executableOverrideEnvFor } from '../../domain/session/executable-override-env.ts'
+import { reclaimAntigravityConversations } from '../../runtime/process/agy-conversation-reclaim.ts'
 import {
   isOpenCodeQuestion,
   sameSwitchableAgent,
@@ -406,6 +408,10 @@ export interface AcpProfileRuntime {
     beforeDispatch?: () => Promise<void>,
     validateBeforeDispatch?: () => void,
   ): Promise<acp.ForkSessionResponse>
+  /** Take an immutable `session/fork` snapshot on the warm connection without switching the runtime's working session. */
+  snapshotFork?(signal?: AbortSignal): Promise<string | undefined>
+  /** Fork a new working `acpSessionId` from `sourceSessionId` onto this idle warm runtime. */
+  forkOntoSelf?(sourceSessionId: string, signal?: AbortSignal): Promise<acp.ForkSessionResponse>
   /** Restore an existing binding; absent implementations fail closed. */
   restore?(
     binding: AcpRuntimeBindingRef,
@@ -4516,6 +4522,52 @@ export class AcpProfileAdapter extends LlmAdapter {
                 ...(latestUsageUpdate !== undefined ? { contextOccupancy: latestUsageUpdate } : {}),
               } as unknown as StreamChunk)
             }
+            if (
+              response.stopReason === 'end_turn' &&
+              finalReason.kind === 'stop' &&
+              !interruptedForInput &&
+              options.signal?.aborted !== true &&
+              !promptSignal.aborted &&
+              continuationBinding !== undefined &&
+              durableSidecar.checkpoints !== undefined
+            ) {
+              try {
+                const policy = durableSidecar.checkpoints.readPolicy()
+                let checkpointAcpSessionId: string | undefined
+                if (
+                  policy.strategy !== 'disabled' &&
+                  typeof runtime.snapshotFork === 'function' &&
+                  supportsFork(runtime.agentCapabilities)
+                ) {
+                  try {
+                    checkpointAcpSessionId = await runtime.snapshotFork()
+                  } catch (forkError) {
+                    self.log?.(
+                      `ACP turn-end checkpoint fork skipped: ${forkError instanceof Error ? forkError.message : String(forkError)}`,
+                    )
+                  }
+                }
+                const existingMaxOrdinal = durableSidecar.checkpoints
+                  .listCheckpoints(sessionKey)
+                  .reduce((max, item) => Math.max(max, item.turnOrdinal), 0)
+                const recorded = durableSidecar.checkpoints.recordSettledTurnAndCheckpoint({
+                  dshSessionId: sessionKey,
+                  liveAcpSessionId: continuationBinding.agentSessionId,
+                  bindingPayload: JSON.stringify(continuationBinding),
+                  turnOrdinal: Math.max(1, continuationBinding.committedPromptOrdinal ?? 1, existingMaxOrdinal + 1),
+                  provider: continuationBinding.provider,
+                  profileId: self.profileId,
+                  ...(checkpointAcpSessionId === undefined ? {} : { checkpointAcpSessionId }),
+                })
+                if (recorded.reclaimableSessionIds.length > 0) {
+                  void self.reclaimAntigravityUuids(recorded.reclaimableSessionIds).catch(() => undefined)
+                }
+              } catch (ckptError) {
+                self.log?.(
+                  `ACP turn-end checkpoint persistence failed: ${ckptError instanceof Error ? ckptError.message : String(ckptError)}`,
+                )
+              }
+            }
             pushChunk({
               type: 'finish',
               reason: finalReason,
@@ -5185,6 +5237,441 @@ export class AcpProfileAdapter extends LlmAdapter {
   /** Explicitly discard only ACP-side continuity; DSH history is untouched. */
   rebindBlank(sessionId: string): Promise<void> {
     return this.runRecoveryOperation(sessionId, (assertCurrent) => this.rebindBlankCurrent(sessionId, assertCurrent))
+  }
+
+  /** Whether this profile advertises or implements `session/fork` checkpointing (e.g. Antigravity). */
+  supportsSessionCheckpoints(routeId: string): boolean {
+    const profile = this.readConfig()
+    if (effectiveRuntimeOf(this.profileId, profile) === 'antigravity') return true
+    const probe = this.probeSnapshot(routeId)?.result
+    if (probe?.kind === 'ok' && supportsFork(probe.agentCapabilities)) return true
+    return false
+  }
+
+  /**
+   * Fork a brand-new working `acpSessionId` from an immutable checkpoint snapshot ID
+   * and commit it as the active binding for `sessionId` (never mutating the checkpoint itself).
+   */
+  async forkWorkingSessionFromCheckpoint(
+    sessionId: string,
+    checkpoint: { readonly checkpointAcpSessionId: string; readonly bindingPayload: string },
+  ): Promise<AcpBindingData> {
+    let resultBinding: AcpBindingData | undefined
+    await this.runRecoveryOperation(sessionId, async (assertCurrent) => {
+      if (this.hasBusySession(sessionId)) {
+        throw LlmError.fromFailure({
+          message: 'ACP session is currently streaming; wait for or stop the current turn before branching.',
+          code: 'ACP_PROMPT_ALREADY_ACTIVE',
+        })
+      }
+      this.assertNoQuarantinedHostCalls(sessionId, true)
+      if (this.sidecar === undefined) {
+        throw LlmError.fromFailure({
+          message: 'ACP sidecar is unavailable; checkpoint branch cannot be made durable.',
+          code: 'ACP_BINDING_UNAVAILABLE',
+        })
+      }
+      const profile = snapshotProfile(this.readConfig())
+      if (profile === undefined) {
+        throw LlmError.fromFailure({
+          message: `ACP profile "${this.profileId}" is no longer configured`,
+          code: 'ACP_UNKNOWN_PROFILE',
+        })
+      }
+      const retired = retiredAgentReason(this.profileId, profile)
+      if (retired !== undefined) throw LlmError.fromFailure({ message: retired, code: 'ACP_AGENT_RETIRED' })
+      if (!this.subprocess.ok) throw LlmError.fromFailure({ message: this.subprocess.message, code: 'ACP_SPAWN_FAILURE' })
+
+      let template: Partial<AcpBindingData> = {}
+      try {
+        template = JSON.parse(checkpoint.bindingPayload) as Partial<AcpBindingData>
+      } catch {
+        template = {}
+      }
+      const latest = await this.sidecar.readLatestBinding(sessionId as never)
+      assertCurrent()
+
+      const session = this.sessionOf(sessionId)
+      const cwd = this.canonicalCwd(
+        session?.workingDirectory ?? template.canonicalCwd ?? (latest?.status === 'ok' ? latest.binding.canonicalCwd : undefined),
+      )
+      const fingerprint = await this.launchFingerprint(profile)
+      assertCurrent()
+
+      const generationId = profileLaunchIdentityHash(this.profileId, profile)
+      const runtimeKey = `${sessionId}:${generationId}`
+      const existingRuntime = this.runtimes.get(runtimeKey)
+      let activeRuntime: AcpProfileRuntime | undefined
+      let forkedSessionId: string | undefined
+
+      if (
+        existingRuntime !== undefined &&
+        existingRuntime.isBusy !== true &&
+        existingRuntime.cancelledSessionRefreshPending !== true &&
+        typeof existingRuntime.forkOntoSelf === 'function'
+      ) {
+        try {
+          const forked = await existingRuntime.forkOntoSelf(checkpoint.checkpointAcpSessionId)
+          forkedSessionId = forked.sessionId
+          activeRuntime = existingRuntime
+        } catch {
+          activeRuntime = undefined
+          forkedSessionId = undefined
+        }
+      }
+
+      if (activeRuntime === undefined || forkedSessionId === undefined) {
+        await this.closeSessionRuntime(sessionId)
+        assertCurrent()
+        const freshRuntime = this.createRuntime(sessionId, profile, cwd)
+        this.runtimes.set(runtimeKey, freshRuntime)
+        if (session !== undefined) this.runtimeOwners.set(freshRuntime, session.identity ?? session)
+        try {
+          if (typeof freshRuntime.fork !== 'function') {
+            throw new Error('ACP runtime does not support session/fork')
+          }
+          const forked = await freshRuntime.fork(checkpoint.checkpointAcpSessionId)
+          assertCurrent()
+          forkedSessionId = forked.sessionId
+          activeRuntime = freshRuntime
+        } catch (error) {
+          await this.releaseRuntime(runtimeKey, freshRuntime)
+          throw LlmError.fromFailure(
+            {
+              message: `ACP checkpoint fork failed: ${error instanceof Error ? error.message : String(error)}`,
+              code: 'ACP_FORK_FAILED',
+            },
+            { cause: error },
+          )
+        }
+      }
+
+      const currentBinding = latest?.status === 'ok' ? latest.binding : undefined
+      const nextGen = currentBinding !== undefined ? currentBinding.generation + 1 : 1
+      const priorEpoch = Math.max(
+        currentBinding !== undefined ? (currentBinding.bindingEpoch ?? currentBinding.generation) : 0,
+        template.bindingEpoch ?? 0,
+        nextGen - 1,
+      )
+      const nextEpoch = priorEpoch + 1
+      const nextHistoryBaseSeq =
+        currentBinding !== undefined
+          ? Math.max(currentBinding.dshCommittedSeq, currentBinding.historyBaseSeq)
+          : (template.historyBaseSeq ?? 0)
+      const dshHead = Math.max((session?.seq ?? 0) - 1, template.dshCommittedSeq ?? 0, nextHistoryBaseSeq, 0)
+      const nextEstablishedAt = Math.max(Date.now(), currentBinding?.establishedAt ?? 0)
+      const agent = activeRuntime.agentInfo ?? template.agent
+
+      const nextBinding: AcpBindingData = {
+        provider: currentBinding?.provider ?? template.provider ?? `acp-${this.profileId}`,
+        agentSessionId: forkedSessionId,
+        profileId: this.profileId,
+        canonicalCwd: cwd,
+        launchFingerprint: fingerprint,
+        agent: {
+          ...(agent?.name === undefined ? {} : { name: agent.name }),
+          ...(agent?.version === undefined ? {} : { version: agent.version }),
+        },
+        protocolVersion: activeRuntime.protocolVersion ?? template.protocolVersion ?? 1,
+        capabilityHash:
+          activeRuntime.agentCapabilities !== undefined
+            ? acpCanonicalHash16(activeRuntime.agentCapabilities)
+            : (template.capabilityHash ?? acpCanonicalHash16({})),
+        configHash:
+          template.configHash ??
+          acpCanonicalHash16({
+            profileId: this.profileId,
+            command: profile.command,
+            args: profile.args,
+            envKeys: Object.keys(profile.env).sort(),
+          }),
+        generation: nextGen,
+        bindingEpoch: nextEpoch,
+        // A newly forked working ACP session has committed 0 prompts on its own binding identity
+        // (matching native session/fork at line 2946), so cold or warm continuation runs convergeConfig
+        // cleanly without requiring pre-existing prompt receipts on the new bindingEpoch.
+        committedPromptOrdinal: 0,
+        historyBaseSeq: nextHistoryBaseSeq,
+        establishedAt: nextEstablishedAt,
+        dshCommittedSeq: dshHead,
+      }
+
+      const sourceTemplateBinding: AcpBindingData = {
+        ...nextBinding,
+        ...(template as Partial<AcpBindingData>),
+        provider: template.provider ?? nextBinding.provider,
+        agentSessionId: template.agentSessionId ?? checkpoint.checkpointAcpSessionId,
+        generation: template.generation ?? currentBinding?.generation ?? 1,
+        bindingEpoch: template.bindingEpoch ?? template.generation ?? currentBinding?.bindingEpoch ?? 1,
+        launchFingerprint: template.launchFingerprint ?? nextBinding.launchFingerprint,
+      }
+
+      await this.sidecar.append(sessionId as never, { kind: 'binding', data: nextBinding })
+      this.sidecar.checkpoints?.cloneBindingScopedState({
+        dshSessionId: sessionId,
+        sourceHashKey: acpCanonicalHash16(modeIntentBindingKey(sourceTemplateBinding)),
+        sourceRawKey: modeIntentBindingKey(sourceTemplateBinding),
+        ...(currentBinding === undefined ? {} : { previousRawKey: modeIntentBindingKey(currentBinding) }),
+        targetHashKey: acpCanonicalHash16(modeIntentBindingKey(nextBinding)),
+        targetRawKey: modeIntentBindingKey(nextBinding),
+        maxOrdinal: 0,
+      })
+      this.sessionControls.advanceBinding(sessionId, currentBinding ?? sourceTemplateBinding, nextBinding)
+      await this.sidecar.writeRecoveryState({
+        dshSessionId: sessionId as never,
+        kind: 'healthy',
+        provider: nextBinding.provider,
+        acpSessionId: nextBinding.agentSessionId,
+        generation: nextBinding.generation,
+        updatedAt: Date.now(),
+      })
+      this.runtimeBindings.set(activeRuntime, nextBinding)
+      this.deliveredHostInstructions.delete(activeRuntime)
+      this.nextGenerations.delete(sessionId)
+      this.continuity.executionOwners.clear(sessionId)
+      this.continuity.executionOwners.clearRecoveryFallback(sessionId)
+      this.inMemoryRecoveryRequired.delete(sessionId)
+      this.inMemoryRecoveryStates.delete(sessionId)
+      await this.persistRuntimeSnapshot(sessionId, activeRuntime)
+      this.controlsChanged?.(sessionId)
+      resultBinding = nextBinding
+    })
+    if (resultBinding === undefined) {
+      throw LlmError.fromFailure({
+        message: 'ACP checkpoint fork did not produce a binding',
+        code: 'ACP_BINDING_UNAVAILABLE',
+      })
+    }
+    return resultBinding
+  }
+
+  /**
+   * Switch `sessionId`'s active ACP binding to an existing intra-session branch tip `acpSessionId`,
+   * cleanly closing any idle runtime holding a different branch's session.
+   */
+  async activateBranchTipBinding(
+    sessionId: string,
+    branchTip: { readonly tipPlacementId?: string; readonly acpSessionId: string; readonly bindingPayload: string },
+  ): Promise<boolean> {
+    let switched = false
+    await this.runRecoveryOperation(sessionId, async (assertCurrent) => {
+      if (this.hasBusySession(sessionId)) {
+        throw LlmError.fromFailure({
+          message: 'ACP session is currently streaming; wait for or stop the current turn before switching branches.',
+          code: 'ACP_PROMPT_ALREADY_ACTIVE',
+        })
+      }
+      this.assertNoQuarantinedHostCalls(sessionId, true)
+      if (this.sidecar === undefined) {
+        throw LlmError.fromFailure({
+          message: 'ACP sidecar is unavailable; branch switch cannot be made durable.',
+          code: 'ACP_BINDING_UNAVAILABLE',
+        })
+      }
+      const latest = await this.sidecar.readLatestBinding(sessionId as never)
+      const recovery = await this.sidecar.readRecoveryState(sessionId as never)
+      assertCurrent()
+      if (
+        latest?.status === 'ok' &&
+        latest.binding.agentSessionId === branchTip.acpSessionId &&
+        recovery?.lastUserAction !== 'rebind-blank' &&
+        (recovery === undefined || recovery.kind === 'healthy')
+      ) {
+        switched = false
+        return
+      }
+
+      const profile = snapshotProfile(this.readConfig())
+      if (profile === undefined) {
+        throw LlmError.fromFailure({
+          message: `ACP profile "${this.profileId}" is no longer configured`,
+          code: 'ACP_UNKNOWN_PROFILE',
+        })
+      }
+      let template: Partial<AcpBindingData> = {}
+      try {
+        template = JSON.parse(branchTip.bindingPayload) as Partial<AcpBindingData>
+      } catch {
+        template = {}
+      }
+
+      const liveRuntime = this.runtimeForSession(sessionId)
+      if (liveRuntime !== undefined && liveRuntime.acpSessionId !== branchTip.acpSessionId) {
+        await this.closeSessionRuntime(sessionId)
+        assertCurrent()
+      }
+
+      const session = this.sessionOf(sessionId)
+      const cwd = this.canonicalCwd(
+        session?.workingDirectory ?? template.canonicalCwd ?? (latest?.status === 'ok' ? latest.binding.canonicalCwd : undefined),
+      )
+      const fingerprint = await this.launchFingerprint(profile)
+      const currentBinding = latest?.status === 'ok' ? latest.binding : undefined
+      const sameAgentSession = currentBinding !== undefined && currentBinding.agentSessionId === branchTip.acpSessionId
+      const nextGen =
+        currentBinding === undefined
+          ? 1
+          : sameAgentSession
+            ? currentBinding.generation
+            : currentBinding.generation + 1
+      const priorEpoch = Math.max(
+        currentBinding !== undefined ? (currentBinding.bindingEpoch ?? currentBinding.generation) : 0,
+        template.bindingEpoch ?? nextGen,
+      )
+      const nextHistoryBaseSeq =
+        currentBinding === undefined
+          ? (template.historyBaseSeq ?? 0)
+          : sameAgentSession
+            ? currentBinding.historyBaseSeq
+            : Math.max(currentBinding.dshCommittedSeq, currentBinding.historyBaseSeq)
+      const nextEstablishedAt =
+        currentBinding !== undefined && sameAgentSession
+          ? currentBinding.establishedAt
+          : Math.max(Date.now(), currentBinding?.establishedAt ?? 0, template.establishedAt ?? 0)
+      const dshHead = Math.max(
+        (session?.seq ?? 0) - 1,
+        template.dshCommittedSeq ?? 0,
+        currentBinding?.dshCommittedSeq ?? 0,
+        nextHistoryBaseSeq,
+        0,
+      )
+
+      const nextBinding: AcpBindingData = {
+        provider: currentBinding?.provider ?? template.provider ?? `acp-${this.profileId}`,
+        agentSessionId: branchTip.acpSessionId,
+        profileId: this.profileId,
+        canonicalCwd: cwd,
+        launchFingerprint: fingerprint,
+        agent: template.agent ?? (currentBinding ? currentBinding.agent : {}),
+        protocolVersion: template.protocolVersion ?? (currentBinding ? currentBinding.protocolVersion : 1),
+        capabilityHash:
+          template.capabilityHash ??
+          (currentBinding ? currentBinding.capabilityHash : acpCanonicalHash16({})),
+        configHash:
+          template.configHash ??
+          acpCanonicalHash16({
+            profileId: this.profileId,
+            command: profile.command,
+            args: profile.args,
+            envKeys: Object.keys(profile.env).sort(),
+          }),
+        generation: nextGen,
+        bindingEpoch: priorEpoch + 1,
+        committedPromptOrdinal: template.committedPromptOrdinal ?? 0,
+        historyBaseSeq: nextHistoryBaseSeq,
+        establishedAt: nextEstablishedAt,
+        dshCommittedSeq: dshHead,
+      }
+
+      const sourceTemplateBinding: AcpBindingData = {
+        ...nextBinding,
+        ...(template as Partial<AcpBindingData>),
+        provider: template.provider ?? nextBinding.provider,
+        agentSessionId: branchTip.acpSessionId,
+        generation: template.generation ?? currentBinding?.generation ?? 1,
+        bindingEpoch: template.bindingEpoch ?? template.generation ?? currentBinding?.bindingEpoch ?? 1,
+        launchFingerprint: template.launchFingerprint ?? nextBinding.launchFingerprint,
+      }
+      let fallbackConfirmedModel: string | undefined
+      if (this.supportsNamedModelSwitch(nextBinding.provider)) {
+        try {
+          const liveSessions = this.hostRoot?.get?.('sessions', false) as
+            | {
+                get?: (
+                  id: string,
+                ) => { requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined } | undefined
+              }
+            | undefined
+          const headerCfg = liveSessions?.get?.(sessionId)?.requestHeader?.()?.config
+          if (headerCfg?.provider === nextBinding.provider && typeof headerCfg.model === 'string') {
+            const parsedSel = acpModelSelection(headerCfg.model)
+            if (parsedSel.kind === 'declared-model') {
+              fallbackConfirmedModel = parsedSel.value
+            }
+          }
+        } catch {
+          fallbackConfirmedModel = undefined
+        }
+      }
+
+      await this.sidecar.append(sessionId as never, { kind: 'binding', data: nextBinding })
+      this.sidecar.checkpoints?.cloneBindingScopedState({
+        dshSessionId: sessionId,
+        sourceHashKey: acpCanonicalHash16(modeIntentBindingKey(sourceTemplateBinding)),
+        sourceRawKey: modeIntentBindingKey(sourceTemplateBinding),
+        ...(currentBinding === undefined ? {} : { previousRawKey: modeIntentBindingKey(currentBinding) }),
+        targetHashKey: acpCanonicalHash16(modeIntentBindingKey(nextBinding)),
+        targetRawKey: modeIntentBindingKey(nextBinding),
+        maxOrdinal: nextBinding.committedPromptOrdinal,
+        ...(fallbackConfirmedModel === undefined ? {} : { fallbackConfirmedModel }),
+      })
+      if (branchTip.tipPlacementId !== undefined) {
+        this.sidecar.checkpoints?.upsertBranchBinding({
+          dshSessionId: sessionId,
+          tipPlacementId: branchTip.tipPlacementId,
+          acpSessionId: nextBinding.agentSessionId,
+          bindingPayload: JSON.stringify(nextBinding),
+        })
+      }
+      this.sessionControls.advanceBinding(sessionId, currentBinding ?? sourceTemplateBinding, nextBinding)
+      await this.sidecar.writeRecoveryState({
+        dshSessionId: sessionId as never,
+        kind: 'healthy',
+        provider: nextBinding.provider,
+        acpSessionId: nextBinding.agentSessionId,
+        generation: nextBinding.generation,
+        updatedAt: Date.now(),
+      })
+      this.nextGenerations.delete(sessionId)
+      this.continuity.executionOwners.clear(sessionId)
+      this.continuity.executionOwners.clearRecoveryFallback(sessionId)
+      this.inMemoryRecoveryRequired.delete(sessionId)
+      this.inMemoryRecoveryStates.delete(sessionId)
+      const keptRuntime = this.runtimeForSession(sessionId)
+      if (keptRuntime !== undefined && keptRuntime.acpSessionId === nextBinding.agentSessionId) {
+        this.runtimeBindings.set(keptRuntime, nextBinding)
+      }
+      this.controlsChanged?.(sessionId)
+      switched = true
+    })
+    return switched
+  }
+
+  /**
+   * Close any idle runtime holding one of `uuids` and safely reclaim unreferenced Antigravity
+   * conversations on disk via `agy conversations clean --yes <uuid>`.
+   */
+  async reclaimAntigravityUuids(uuids: readonly string[]): Promise<string[]> {
+    if (uuids.length === 0) return []
+    const targetSet = new Set(uuids)
+    for (const [key, rt] of [...this.runtimes.entries()]) {
+      if (rt.acpSessionId !== undefined && targetSet.has(rt.acpSessionId) && rt.isBusy !== true) {
+        await this.releaseRuntime(key, rt).catch(() => undefined)
+      }
+    }
+    const profile = snapshotProfile(this.readConfig())
+    if (effectiveRuntimeOf(this.profileId, profile) !== 'antigravity' || !this.subprocess.ok) {
+      return []
+    }
+    const safeTargets =
+      this.sidecar?.checkpoints !== undefined
+        ? this.sidecar.checkpoints.filterReclaimableUuids(uuids)
+        : [...uuids]
+    if (safeTargets.length === 0) return []
+    const overrideKey = executableOverrideEnvFor('antigravity')
+    return await reclaimAntigravityConversations({
+      seam: this.subprocess.seam,
+      uuids: safeTargets,
+      config: {
+        ...(profile?.command === undefined ? {} : { command: profile.command }),
+        ...(profile?.env === undefined ? {} : { env: profile.env }),
+        ...(overrideKey === undefined ? {} : { executableOverrideEnv: overrideKey }),
+      },
+      isProtected: (id) =>
+        this.sidecar?.checkpoints !== undefined &&
+        this.sidecar.checkpoints.filterReclaimableUuids([id]).length === 0,
+      onWarn: (msg) => this.log?.(msg),
+    })
   }
 
   private async runRecoveryOperation(

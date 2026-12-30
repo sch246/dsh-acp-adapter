@@ -61,6 +61,8 @@ import { approvalReviewAgent, supportsLocalApprovalReview } from '../contract/ap
 import { reviewPeerStatus } from '../contract/review-peer.ts'
 import { acpModelSelection, isAcpModelRouteWithinBounds } from '../contract/model-selection.ts'
 import { acpProbeConfigKey, acpVersionCompatibility, catalogIdOf } from '../domain/session/agent-config.ts'
+import { effectiveRuntimeOf } from '../contract/agent-config.ts'
+import { supportsFork } from '../protocol/v1/connection.ts'
 import { registryVersionOf } from '../domain/session/registry-versions.ts'
 import type { AcpAgentConfig } from '../domain/session/agent-config.ts'
 import type { AcpErrorCategory } from '../protocol/v1/types.ts'
@@ -107,6 +109,18 @@ import type {
   AcpSwarmFrame,
   AcpSwarmView,
   AcpVendorSubagentAddress,
+  AcpCheckpointPolicy,
+  AcpCheckpointPolicyPatch,
+  AcpSessionCheckpointStateView,
+  AcpCheckpointCapableRoutesView,
+  AcpAnchorTurnPlacementInput,
+  AcpAnchorTurnPlacementView,
+  AcpDeleteCheckpointInput,
+  AcpDeleteCheckpointView,
+  AcpPrepareCheckpointBranchInput,
+  AcpPrepareCheckpointBranchView,
+  AcpSwitchBranchTipInput,
+  AcpSwitchBranchTipView,
 } from '../contract/remote.ts'
 
 /** `<command> --version` 尽力而为的短超时（毫秒）。 */
@@ -486,6 +500,19 @@ export interface AcpRemoteServiceDeps {
   projectedSubagentIds?: () => Promise<readonly string[]>
   /** Whether the DSH durable attachment service is mounted for ACP image input. */
   imageInputAvailable?: boolean
+  /** Host-owned ACP turn checkpoints, retention policy, and intra-session branch tip bindings. */
+  checkpoints?: {
+    readonly checkpointCapableProviderRoutes: () => Promise<readonly string[]>
+    readonly getPolicy: () => Promise<AcpCheckpointPolicy>
+    readonly setPolicy: (patch: AcpCheckpointPolicyPatch) => Promise<AcpCheckpointPolicy>
+    readonly getSessionState: (sessionId: string, providerHint?: string) => Promise<AcpSessionCheckpointStateView>
+    readonly anchorTurnPlacement: (input: AcpAnchorTurnPlacementInput) => Promise<AcpAnchorTurnPlacementView>
+    readonly deleteCheckpoint: (input: AcpDeleteCheckpointInput) => Promise<AcpDeleteCheckpointView>
+    readonly prepareCheckpointBranch: (
+      input: AcpPrepareCheckpointBranchInput,
+    ) => Promise<AcpPrepareCheckpointBranchView>
+    readonly switchBranchTip: (input: AcpSwitchBranchTipInput) => Promise<AcpSwitchBranchTipView>
+  }
 }
 
 // ---------- 缺省实现：executable / version（全经宿主 subprocess seam） ----------
@@ -585,6 +612,7 @@ interface ResolvedDeps {
   readonly ownedSessionReadGate: NonNullable<AcpRemoteServiceDeps['ownedSessionReadGate']> | null
   readonly activityReadStatus: NonNullable<AcpRemoteServiceDeps['activityReadStatus']> | null
   readonly projectedSubagentIds: NonNullable<AcpRemoteServiceDeps['projectedSubagentIds']> | null
+  readonly checkpoints: NonNullable<AcpRemoteServiceDeps['checkpoints']> | null
   readonly imageInputAvailable: boolean
   readonly localAiReview: boolean
 }
@@ -663,6 +691,7 @@ export class AcpRemoteService extends TypertRemoteService {
       ownedSessionReadGate: deps.ownedSessionReadGate ?? deps.activityAccess ?? null,
       activityReadStatus: deps.activityReadStatus ?? null,
       projectedSubagentIds: deps.projectedSubagentIds ?? null,
+      checkpoints: deps.checkpoints ?? null,
       imageInputAvailable: deps.imageInputAvailable ?? false,
       localAiReview:
         subprocess.ok && subprocess.seam.localExecution === true && supportsLocalApprovalReview(process.platform),
@@ -1214,6 +1243,141 @@ export class AcpRemoteService extends TypertRemoteService {
         : {}),
       historicalProviders: [...new Set(history?.filter((id) => acpAgentIdFromRoute(id) !== undefined))].sort(),
     }
+  }
+
+  /** Live ACP provider routes that support `session/fork` checkpointing (e.g. Antigravity). */
+  @Remote('checkpointCapableProviderRoutes')
+  async checkpointCapableProviderRoutes(): Promise<AcpCheckpointCapableRoutesView> {
+    if (this.resolved.checkpoints !== null) {
+      const providers = await this.resolved.checkpoints.checkpointCapableProviderRoutes()
+      return { providers: [...new Set(providers)].sort() }
+    }
+    const providers: string[] = []
+    for (const [id, config] of this.resolved.registry.agents().entries()) {
+      if (retiredAgentReason(id, config) !== undefined) continue
+      const route = acpRouteId(id)
+      if (effectiveRuntimeOf(id, config) === 'antigravity') {
+        providers.push(route)
+        continue
+      }
+      const probe = this.resolved.registry.probeCacheFor(id)?.probeSnapshot(route)?.result
+      if (probe?.kind === 'ok' && supportsFork(probe.agentCapabilities)) {
+        providers.push(route)
+      }
+    }
+    return { providers: providers.sort() }
+  }
+
+  /** Read the persisted ACP turn-checkpoint retention policy. */
+  @Remote('getCheckpointPolicy')
+  async getCheckpointPolicy(): Promise<AcpCheckpointPolicy> {
+    if (this.resolved.checkpoints === null) {
+      return {
+        strategy: 'every-turn-persistent',
+        maxPerSession: 16,
+        recentDenseCount: 6,
+        ttlMs: null,
+      }
+    }
+    return await this.resolved.checkpoints.getPolicy()
+  }
+
+  /** Update and persist the ACP turn-checkpoint retention policy at runtime. */
+  @Remote('setCheckpointPolicy')
+  async setCheckpointPolicy(patch: AcpCheckpointPolicyPatch): Promise<AcpCheckpointPolicy> {
+    if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
+      throw badRequest('Invalid ACP checkpoint policy patch')
+    }
+    const principal = principalOf(this.ctx.invocation)
+    if (
+      principal !== undefined &&
+      this.ctx.get('remoteAccess')?.decide({
+        principal,
+        action: 'settings/mutate',
+        resources: [{ kind: 'global' }],
+      }).kind !== 'allow'
+    ) {
+      throw acpRemoteFailure('user-rejected', 'Host settings access is required to update checkpoint policy')
+    }
+    if (this.resolved.checkpoints === null) {
+      throw acpRemoteFailure('config', 'ACP checkpoint policy storage is unavailable on this Host')
+    }
+    return await this.resolved.checkpoints.setPolicy(patch)
+  }
+
+  /** Read checkpoint capability, policy, saved checkpoints, and bound branch tips for a DSH session. */
+  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
+  async getSessionCheckpointState(sessionId: string, providerHint?: string): Promise<AcpSessionCheckpointStateView> {
+    validateActivitySessionId(sessionId)
+    if (!this.callerCanReadSession(sessionId)) {
+      throw acpRemoteFailure('user-rejected', 'ACP checkpoint access is not authorized for this DSH session')
+    }
+    if (providerHint !== undefined && (typeof providerHint !== 'string' || providerHint.length > 256)) {
+      throw badRequest('Invalid ACP provider hint')
+    }
+    if (this.resolved.checkpoints === null) {
+      return {
+        supported: false,
+        policy: await this.getCheckpointPolicy(),
+        checkpoints: [],
+        boundTipPlacementIds: [],
+      }
+    }
+    return await this.resolved.checkpoints.getSessionState(sessionId, providerHint)
+  }
+
+  /** Delete an individual immutable checkpoint and reclaim its native conversation if unreferenced. */
+  @Remote({ resources: { session: (input) => SessionId(input.sessionId) } })
+  async deleteCheckpoint(input: AcpDeleteCheckpointInput): Promise<AcpDeleteCheckpointView> {
+    if (typeof input !== 'object' || input === null) throw badRequest('Invalid deleteCheckpoint request')
+    validateActivitySessionId(input.sessionId)
+    if (typeof input.checkpointId !== 'string' || input.checkpointId.trim().length === 0 || input.checkpointId.length > 256) {
+      throw badRequest('Invalid ACP checkpointId')
+    }
+    const principal = principalOf(this.ctx.invocation)
+    if (!this.sessionActionAllowed(input.sessionId, principal, 'session/prompt')) {
+      throw acpRemoteFailure('user-rejected', 'Deleting ACP checkpoints is not authorized for this DSH session')
+    }
+    if (this.resolved.checkpoints === null) {
+      throw acpRemoteFailure('config', 'ACP checkpoint storage is unavailable on this Host')
+    }
+    return await this.resolved.checkpoints.deleteCheckpoint(input)
+  }
+
+  /** Host-internal seam called by ContextOS when an assistant turn placement settles. */
+  async anchorTurnPlacement(input: AcpAnchorTurnPlacementInput): Promise<AcpAnchorTurnPlacementView> {
+    if (typeof input !== 'object' || input === null) throw badRequest('Invalid anchorTurnPlacement input')
+    validateActivitySessionId(input.sessionId)
+    if (typeof input.placementId !== 'string' || input.placementId.trim().length === 0) {
+      throw badRequest('Invalid anchor placementId')
+    }
+    if (this.resolved.checkpoints === null) {
+      return { boundTip: false }
+    }
+    return await this.resolved.checkpoints.anchorTurnPlacement(input)
+  }
+
+  /** Host-internal seam called by ContextOS before running an edited or branched user message. */
+  async prepareCheckpointBranch(input: AcpPrepareCheckpointBranchInput): Promise<AcpPrepareCheckpointBranchView> {
+    if (typeof input !== 'object' || input === null) throw badRequest('Invalid prepareCheckpointBranch input')
+    validateActivitySessionId(input.sessionId)
+    if (input.mode !== 'replaceSubtree' && input.mode !== 'branch') {
+      throw badRequest('Invalid prepareCheckpointBranch mode')
+    }
+    if (this.resolved.checkpoints === null) {
+      throw acpRemoteFailure('config', 'ACP checkpoint branching is unavailable on this Host')
+    }
+    return await preserveAcpFailure(() => this.resolved.checkpoints!.prepareCheckpointBranch(input))
+  }
+
+  /** Host-internal seam called by ContextOS when switching intra-session branch tips (`cursor.set`). */
+  async switchBranchTip(input: AcpSwitchBranchTipInput): Promise<AcpSwitchBranchTipView> {
+    if (typeof input !== 'object' || input === null) throw badRequest('Invalid switchBranchTip input')
+    validateActivitySessionId(input.sessionId)
+    if (this.resolved.checkpoints === null) {
+      return { ok: false, switched: false }
+    }
+    return await preserveAcpFailure(() => this.resolved.checkpoints!.switchBranchTip(input))
   }
 
   @Remote('projectedSubagentIds')

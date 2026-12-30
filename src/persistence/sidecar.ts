@@ -15,6 +15,29 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { IndependentSessionRequests, independentSessionSchema } from './independent-session.ts'
+import {
+  AcpCheckpointStore,
+  acpCheckpointSchema,
+  DEFAULT_ACP_CHECKPOINT_POLICY,
+  isStrictAgyUuid,
+  normalizeCheckpointPolicy,
+  type AcpBranchBindingStoredRecord,
+  type AcpCheckpointPolicy as AcpPersistedCheckpointPolicy,
+  type AcpCheckpointPolicyPatch as AcpPersistedCheckpointPolicyPatch,
+  type AcpCheckpointStoredRecord,
+  type AcpCheckpointStrategy as AcpPersistedCheckpointStrategy,
+} from './checkpoints.ts'
+export {
+  AcpCheckpointStore,
+  DEFAULT_ACP_CHECKPOINT_POLICY,
+  isStrictAgyUuid,
+  normalizeCheckpointPolicy,
+  type AcpBranchBindingStoredRecord,
+  type AcpCheckpointStoredRecord,
+  type AcpPersistedCheckpointPolicy,
+  type AcpPersistedCheckpointPolicyPatch,
+  type AcpPersistedCheckpointStrategy,
+}
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite'
 import { handoffRecordSchema, type HandoffRecord } from './handoff.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -499,6 +522,7 @@ type StampedEntry = {
  */
 export interface AcpSidecar {
   readonly independentSessions?: IndependentSessionRequests
+  readonly checkpoints?: AcpCheckpointStore
   /** 存储根目录（`<dshHome>/dsh-acp`）。 */
   readonly root: string
   /** Synchronously initialize a durable journal identity; storage failure throws before publication. */
@@ -935,6 +959,7 @@ interface QueuedAudit {
 
 const SCHEMA_SQL = `
 ${independentSessionSchema}
+${acpCheckpointSchema}
 CREATE TABLE IF NOT EXISTS audit (
   record_id TEXT NOT NULL,
   dsh_session_id TEXT NOT NULL,
@@ -1209,6 +1234,7 @@ function copyLegacyActivityRows(db: DatabaseSync): number {
 
 class SidecarStore implements AcpSidecar {
   readonly independentSessions = new IndependentSessionRequests(() => this.ensureDb())
+  readonly checkpoints: AcpCheckpointStore
   readonly root: string
   private readonly now: () => number
   private readonly warn: (message: string) => void
@@ -1267,6 +1293,11 @@ class SidecarStore implements AcpSidecar {
     this.root = options.root
     this.uncommittedWithdrawals = options.uncommittedWithdrawals ?? new UncommittedWithdrawals()
     this.now = options.now ?? ((): number => Date.now())
+    this.checkpoints = new AcpCheckpointStore(
+      () => this.ensureDb(),
+      () => (this.db !== undefined || existsSync(this.dbPath) ? this.ensureDb() : undefined),
+      this.now,
+    )
     this.warn = options.warn ?? ((): void => undefined)
     this.queueLimit = options.queueLimit ?? ACP_SIDECAR_AUDIT_QUEUE_LIMIT
   }

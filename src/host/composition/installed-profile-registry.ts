@@ -54,8 +54,8 @@ import {
   AntigravityLiveSubagentWriter,
   type AntigravityLiveSubagentWriterDeps,
 } from '../subagent/antigravity-live-writer.ts'
-import type { AcpRecoveryView } from '../../contract/remote.ts'
-import type { AcpRecoveryState } from '../../persistence/sidecar.ts'
+import type { AcpCheckpointRecordView, AcpRecoveryView } from '../../contract/remote.ts'
+import { DEFAULT_ACP_CHECKPOINT_POLICY, type AcpCheckpointStoredRecord, type AcpRecoveryState } from '../../persistence/sidecar.ts'
 
 export type ActivityReadStatus = 'owned' | 'binding-pending' | 'denied'
 
@@ -963,6 +963,280 @@ export async function installInstalledProfileRegistry(
         const id = acpAgentIdFromRoute(provider)
         return id === undefined ? undefined : profileAdapters.get(id)
       },
+      checkpoints: (() => {
+        const toCheckpointView = (record: AcpCheckpointStoredRecord): AcpCheckpointRecordView => ({
+          checkpointId: record.checkpointId,
+          dshSessionId: record.dshSessionId,
+          anchorPlacementId: record.anchorPlacementId,
+          turnOrdinal: record.turnOrdinal,
+          assistantMessageId: record.assistantMessageId,
+          provider: record.provider,
+          profileId: record.profileId,
+          createdAt: record.createdAt,
+        })
+
+        const isRouteCheckpointCapable = (route: string | undefined): boolean => {
+          if (route === undefined) return false
+          const profileId = acpAgentIdFromRoute(route)
+          if (profileId === undefined) return false
+          const profileConfig = activeAgents[profileId] ?? agents[profileId]
+          if (profileConfig === undefined || retiredAgentReason(profileId, profileConfig) !== undefined) return false
+          if (effectiveRuntimeOf(profileId, profileConfig) === 'antigravity') return true
+          return profileAdapters.get(profileId)?.supportsSessionCheckpoints(route) === true
+        }
+
+        const resolveSessionRoute = async (sessionId: string, providerHint?: string): Promise<string | undefined> => {
+          const lookup = await sidecar.readLatestBinding(sessionId as never).catch(() => undefined)
+          if (lookup?.status === 'ok') return lookup.binding.provider
+          if (typeof providerHint === 'string' && providerHint.trim().length > 0) return providerHint.trim()
+          const liveHeader = sessionStore?.get(sessionId)?.requestHeader()?.config.provider
+          if (typeof liveHeader === 'string' && liveHeader.length > 0) return liveHeader
+          try {
+            const liveAgents = holder.get('agents', false) as
+              | { get?: (id: string) => { model?: { current?: () => { provider?: string } | undefined } } | undefined }
+              | undefined
+            const liveSelected = liveAgents?.get?.(sessionId)?.model?.current?.()?.provider
+            if (typeof liveSelected === 'string' && liveSelected.length > 0) return liveSelected
+          } catch {
+            /* optional seam */
+          }
+          try {
+            const query = holder.get('sessionQuery', false) as
+              | {
+                  observeSession?: (
+                    id: string,
+                    opts: { projectionMode: 'all' },
+                  ) => Promise<{
+                    projections?: { values?: { modelSelection?: { next?: { provider?: string } } } }
+                    [Symbol.dispose](): void
+                  }>
+                }
+              | undefined
+            const obs = await query?.observeSession?.(sessionId, { projectionMode: 'all' })
+            if (obs !== undefined) {
+              try {
+                const savedProvider = obs.projections?.values?.modelSelection?.next?.provider
+                if (typeof savedProvider === 'string' && savedProvider.length > 0) return savedProvider
+              } finally {
+                obs[Symbol.dispose]()
+              }
+            }
+          } catch {
+            /* optional seam */
+          }
+          return undefined
+        }
+
+        const assertSessionIdle = (sessionId: string): void => {
+          for (const adapter of profileAdapters.values()) {
+            if (adapter.hasBusySession(sessionId)) {
+              throw new Error('ACP session is currently streaming; wait for or stop the current turn first.')
+            }
+          }
+        }
+
+        const reclaimWithProfile = async (
+          preferredProfileId: string | undefined,
+          uuids: readonly string[],
+        ): Promise<string[]> => {
+          if (uuids.length === 0) return []
+          if (preferredProfileId !== undefined) {
+            const adapter = profileAdapters.get(preferredProfileId)
+            if (adapter !== undefined) return await adapter.reclaimAntigravityUuids(uuids)
+          }
+          for (const [id, adapter] of profileAdapters.entries()) {
+            const cfg = activeAgents[id] ?? agents[id]
+            if (effectiveRuntimeOf(id, cfg) === 'antigravity') {
+              return await adapter.reclaimAntigravityUuids(uuids)
+            }
+          }
+          return []
+        }
+
+        return {
+          checkpointCapableProviderRoutes: async () => {
+            const capable: string[] = []
+            for (const id of registrations.keys()) {
+              const route = acpRouteId(id)
+              if (isRouteCheckpointCapable(route)) capable.push(route)
+            }
+            return capable.sort()
+          },
+          getPolicy: async () => sidecar.checkpoints?.readPolicy() ?? DEFAULT_ACP_CHECKPOINT_POLICY,
+          setPolicy: async (patch) => {
+            if (sidecar.checkpoints === undefined) throw new Error('ACP checkpoint store is unavailable')
+            return sidecar.checkpoints.writePolicy(patch)
+          },
+          getSessionState: async (sessionId, providerHint) => {
+            const policy = sidecar.checkpoints?.readPolicy() ?? DEFAULT_ACP_CHECKPOINT_POLICY
+            const rows = sidecar.checkpoints?.listCheckpoints(sessionId) ?? []
+            const tips = sidecar.checkpoints?.listBranchBindings(sessionId) ?? []
+            const resolvedRoute = await resolveSessionRoute(sessionId, providerHint)
+            const supported = rows.length > 0 || isRouteCheckpointCapable(resolvedRoute)
+            return {
+              supported,
+              policy,
+              checkpoints: rows.map(toCheckpointView),
+              boundTipPlacementIds: tips.map((tip) => tip.tipPlacementId),
+            }
+          },
+          anchorTurnPlacement: async (input) => {
+            if (sidecar.checkpoints === undefined) return { boundTip: false }
+            const lookup = await sidecar.readLatestBinding(input.sessionId as never).catch(() => undefined)
+            const recovery = await sidecar.readRecoveryState(input.sessionId as never).catch(() => undefined)
+            const fallbackLatestBinding =
+              lookup?.status === 'ok' && recovery?.lastUserAction !== 'rebind-blank'
+                ? {
+                    acpSessionId: lookup.binding.agentSessionId,
+                    bindingPayload: JSON.stringify(lookup.binding),
+                    turnOrdinal: Math.max(1, lookup.binding.committedPromptOrdinal ?? 1),
+                  }
+                : undefined
+            const result = sidecar.checkpoints.anchorTurnPlacement({
+              ...input,
+              ...(fallbackLatestBinding === undefined ? {} : { fallbackLatestBinding }),
+            })
+            return {
+              ...(result.checkpoint === undefined ? {} : { checkpoint: toCheckpointView(result.checkpoint) }),
+              boundTip: result.boundTip,
+            }
+          },
+          deleteCheckpoint: async (input) => {
+            if (sidecar.checkpoints === undefined) return { deleted: false }
+            const existing = sidecar.checkpoints.getCheckpointById(input.sessionId, input.checkpointId)
+            if (existing === undefined) return { deleted: false }
+            const deleted = sidecar.checkpoints.deleteCheckpoint(input.sessionId, input.checkpointId)
+            if (!deleted.deleted) return { deleted: false }
+            let reclaimedSessionId: string | undefined
+            if (deleted.reclaimableSessionId !== undefined) {
+              const reclaimed = await reclaimWithProfile(existing.profileId, [deleted.reclaimableSessionId])
+              reclaimedSessionId = reclaimed[0] ?? deleted.reclaimableSessionId
+            }
+            return {
+              deleted: true,
+              ...(reclaimedSessionId === undefined ? {} : { reclaimedSessionId }),
+            }
+          },
+          prepareCheckpointBranch: async (input) => {
+            if (sidecar.checkpoints === undefined) throw new Error('ACP checkpoint store is unavailable')
+            assertSessionIdle(input.sessionId)
+
+            let origin: 'blank' | 'checkpoint'
+            let targetProfileId: string | undefined
+
+            if (input.anchorPlacementId === null) {
+              origin = 'blank'
+              const latest = await sidecar.readLatestBinding(input.sessionId as never)
+              if (latest?.status === 'ok') {
+                targetProfileId = acpAgentIdFromRoute(latest.binding.provider) ?? latest.binding.profileId
+                const adapter = profileAdapters.get(targetProfileId)
+                if (adapter !== undefined) {
+                  await adapter.rebindBlank(input.sessionId)
+                }
+              }
+            } else {
+              origin = 'checkpoint'
+              const ckpt =
+                input.checkpointId !== undefined && input.checkpointId !== null
+                  ? sidecar.checkpoints.getCheckpointById(input.sessionId, input.checkpointId)
+                  : sidecar.checkpoints.getCheckpointByAnchor(input.sessionId, input.anchorPlacementId)
+              if (
+                ckpt === undefined ||
+                (ckpt.anchorPlacementId !== null && ckpt.anchorPlacementId !== input.anchorPlacementId)
+              ) {
+                throw new Error('ACP checkpoint is unavailable or has already been deleted for this turn')
+              }
+              targetProfileId = ckpt.profileId
+              const adapter = profileAdapters.get(ckpt.profileId)
+              if (adapter === undefined) {
+                throw new Error(`ACP profile "${ckpt.profileId}" is no longer available`)
+              }
+              await adapter.forkWorkingSessionFromCheckpoint(input.sessionId, ckpt)
+            }
+
+            let reclaimedCount = 0
+            if (
+              input.mode === 'replaceSubtree' &&
+              Array.isArray(input.reclaimPlacementIds) &&
+              input.reclaimPlacementIds.length > 0
+            ) {
+              const plan = sidecar.checkpoints.reclaimPlacements({
+                dshSessionId: input.sessionId,
+                reclaimPlacementIds: input.reclaimPlacementIds,
+                protectedAnchorPlacementId: input.anchorPlacementId,
+              })
+              if (plan.reclaimableSessionIds.length > 0) {
+                const reclaimed = await reclaimWithProfile(targetProfileId, plan.reclaimableSessionIds)
+                reclaimedCount = reclaimed.length > 0 ? reclaimed.length : plan.reclaimableSessionIds.length
+              }
+            }
+
+            return {
+              ok: true as const,
+              origin,
+              reclaimedCount,
+            }
+          },
+          switchBranchTip: async (input) => {
+            if (sidecar.checkpoints === undefined) return { ok: false, switched: false }
+            assertSessionIdle(input.sessionId)
+
+            if (input.tipPlacementId === null) {
+              const latest = await sidecar.readLatestBinding(input.sessionId as never)
+              const recovery = await sidecar.readRecoveryState(input.sessionId as never)
+              if (latest?.status === 'ok' && recovery?.lastUserAction !== 'rebind-blank') {
+                const profileId = acpAgentIdFromRoute(latest.binding.provider) ?? latest.binding.profileId
+                const adapter = profileAdapters.get(profileId)
+                if (adapter !== undefined) {
+                  await adapter.rebindBlank(input.sessionId)
+                  return { ok: true, switched: true }
+                }
+              }
+              return { ok: true, switched: false }
+            }
+
+            const tip = sidecar.checkpoints.getBranchBinding(input.sessionId, input.tipPlacementId)
+            if (tip !== undefined) {
+              let profileId: string | undefined
+              try {
+                const parsed = JSON.parse(tip.bindingPayload) as { provider?: string; profileId?: string }
+                profileId =
+                  (typeof parsed.provider === 'string' ? acpAgentIdFromRoute(parsed.provider) : undefined) ??
+                  parsed.profileId
+              } catch {
+                profileId = undefined
+              }
+              if (profileId === undefined) {
+                const latest = await sidecar.readLatestBinding(input.sessionId as never)
+                if (latest?.status === 'ok') {
+                  profileId = acpAgentIdFromRoute(latest.binding.provider) ?? latest.binding.profileId
+                }
+              }
+              const adapter = profileId === undefined ? undefined : profileAdapters.get(profileId)
+              if (adapter === undefined) return { ok: false, switched: false }
+              const switched = await adapter.activateBranchTipBinding(input.sessionId, tip)
+              return { ok: true, switched }
+            }
+
+            // Fallback: fork a fresh working session from tipPlacementId's immutable checkpoint if present.
+            const ckpt = sidecar.checkpoints.getCheckpointByAnchor(input.sessionId, input.tipPlacementId)
+            if (ckpt !== undefined) {
+              const adapter = profileAdapters.get(ckpt.profileId)
+              if (adapter === undefined) return { ok: false, switched: false }
+              const forkedBinding = await adapter.forkWorkingSessionFromCheckpoint(input.sessionId, ckpt)
+              sidecar.checkpoints.upsertBranchBinding({
+                dshSessionId: input.sessionId,
+                tipPlacementId: input.tipPlacementId,
+                acpSessionId: forkedBinding.agentSessionId,
+                bindingPayload: JSON.stringify(forkedBinding),
+              })
+              return { ok: true, switched: true }
+            }
+
+            return { ok: false, switched: false }
+          },
+        }
+      })(),
     })
   }
 

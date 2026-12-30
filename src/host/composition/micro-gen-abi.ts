@@ -213,6 +213,17 @@ export interface AcpProfileAdapterFace extends LlmAdapter {
   ): Promise<void>
   rebindBlank(sessionId: string): Promise<void>
   retryOriginal(sessionId: string): Promise<void>
+  hasBusySession(sessionId: string): boolean
+  supportsSessionCheckpoints(routeId: string): boolean
+  forkWorkingSessionFromCheckpoint(
+    sessionId: string,
+    checkpoint: { readonly checkpointAcpSessionId: string; readonly bindingPayload: string },
+  ): Promise<AcpBindingData>
+  activateBranchTipBinding(
+    sessionId: string,
+    branchTip: { readonly tipPlacementId?: string; readonly acpSessionId: string; readonly bindingPayload: string },
+  ): Promise<boolean>
+  reclaimAntigravityUuids(uuids: readonly string[]): Promise<string[]>
   configureApprovalReview(enabled: boolean, devinModel: string): void
   disposeSession(session: { readonly id: string; readonly identity?: object }): Promise<void>
   close(): Promise<void>

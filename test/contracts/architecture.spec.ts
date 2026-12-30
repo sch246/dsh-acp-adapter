@@ -93,6 +93,7 @@ function layerOf(srcRel: string): Layer | undefined {
   if (srcRel.startsWith('contract/')) return 'contract'
   if (srcRel.startsWith('remote/')) return 'remote'
   if (srcRel.startsWith('host/approval-review/')) return 'hostApprovalReview'
+  if (srcRel === 'host/kernel-seam.ts') return 'hostComposition'
   if (srcRel.startsWith('host/composition/')) return 'hostComposition'
   if (srcRel.startsWith('host/handoff/')) return 'hostComposition'
   if (srcRel.startsWith('host/subagent/')) return 'hostComposition'
@@ -185,6 +186,9 @@ const ALLOWED_SRC_ESCAPES: Readonly<Record<string, readonly string[]>> = {
 
 /** Exact shared pure-leaf edges; do not widen layer-level import permissions. */
 const ALLOWED_CROSS_FILE_EDGES = new Set([
+  'agents/antigravity.ts->domain/session/executable-override-env.ts',
+  'agents/claude.ts->domain/session/executable-override-env.ts',
+  'agents/compatibility.ts->domain/session/executable-override-env.ts',
   // Only protocol facts cross these boundaries; approval ownership stays with the common runtime.
   'runtime/session/session-runtime.ts->agents/opencode.ts',
   'domain/policy/permissions.ts->agents/antigravity.ts',

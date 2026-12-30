@@ -1219,6 +1219,53 @@ export class ProfileAdapterSlotProxy extends LlmAdapter {
     )
   }
 
+  hasBusySession(sessionId: string): boolean {
+    return this.manager
+      .liveGenerations()
+      .some((rec) => rec.generation.peekProfile(this.profileId)?.hasBusySession(sessionId) === true)
+  }
+
+  supportsSessionCheckpoints(routeId: string): boolean {
+    const acquired = this.manager.acquireTopLease({ kind: 'supports-checkpoints', label: this.profileId })
+    try {
+      return acquired.generation.ensureProfile(this.profileId).supportsSessionCheckpoints(routeId)
+    } finally {
+      acquired.release()
+    }
+  }
+
+  async forkWorkingSessionFromCheckpoint(
+    sessionId: string,
+    checkpoint: { readonly checkpointAcpSessionId: string; readonly bindingPayload: string },
+  ): Promise<AcpBindingData> {
+    const drainingOwner = this.manager.findDrainingHandoffOwner(this.profileId, sessionId)
+    if (drainingOwner !== undefined) {
+      await drainingOwner.adapter.disposeSession({ id: sessionId }).catch(() => undefined)
+    }
+    return await this.manager.withActiveGeneration({ kind: 'fork-from-checkpoint', label: this.profileId }, (gen) =>
+      gen.ensureProfile(this.profileId).forkWorkingSessionFromCheckpoint(sessionId, checkpoint),
+    )
+  }
+
+  async activateBranchTipBinding(
+    sessionId: string,
+    branchTip: { readonly tipPlacementId?: string; readonly acpSessionId: string; readonly bindingPayload: string },
+  ): Promise<boolean> {
+    const drainingOwner = this.manager.findDrainingHandoffOwner(this.profileId, sessionId)
+    if (drainingOwner !== undefined) {
+      await drainingOwner.adapter.disposeSession({ id: sessionId }).catch(() => undefined)
+    }
+    return await this.manager.withActiveGeneration({ kind: 'activate-branch-tip', label: this.profileId }, (gen) =>
+      gen.ensureProfile(this.profileId).activateBranchTipBinding(sessionId, branchTip),
+    )
+  }
+
+  async reclaimAntigravityUuids(uuids: readonly string[]): Promise<string[]> {
+    return await this.manager.withActiveGeneration({ kind: 'reclaim-agy-uuids', label: this.profileId }, (gen) =>
+      gen.ensureProfile(this.profileId).reclaimAntigravityUuids(uuids),
+    )
+  }
+
   configureApprovalReview(enabled: boolean, devinModel: string): void {
     for (const rec of this.manager.liveGenerations()) {
       rec.generation.peekProfile(this.profileId)?.configureApprovalReview(enabled, devinModel)

@@ -1176,6 +1176,72 @@ export class AcpSessionRuntime {
     }
   }
 
+  /**
+   * Take an immutable `session/fork` snapshot of the current idle session over the warm connection,
+   * leaving `this.sessionId` bound to the active working session.
+   */
+  async snapshotFork(signal?: AbortSignal): Promise<string | undefined> {
+    if (this.promptClaimed || this.agentTurnFailure !== undefined) return undefined
+    const connection = this.connection
+    const sessionId = this.sessionId
+    if (
+      connection === undefined ||
+      sessionId === undefined ||
+      connection.isClosed ||
+      connection.isTransportAvailable === false ||
+      !supportsFork(connection.agentCapabilities)
+    ) {
+      return undefined
+    }
+    const response = await connection.forkSession(
+      sessionId,
+      { cwd: this.options.cwd, mcpServers: [] },
+      signal === undefined ? { timeoutMs: 10_000 } : { signal, timeoutMs: 10_000 },
+    )
+    if (
+      typeof response.sessionId !== 'string' ||
+      response.sessionId.trim().length === 0 ||
+      response.sessionId === sessionId
+    ) {
+      return undefined
+    }
+    return response.sessionId
+  }
+
+  /**
+   * Fork a new working `acpSessionId` from an immutable checkpoint ID onto this already-warm idle runtime,
+   * switching `this.sessionId` to the newly forked working session without spawning a second Agent process.
+   */
+  async forkOntoSelf(sourceSessionId: string, signal?: AbortSignal): Promise<acp.ForkSessionResponse> {
+    if (this.agentTurnFailure !== undefined) throw this.agentTurnFailure.view.error
+    if (this.promptClaimed) throw new Error('ACP_PROMPT_ALREADY_ACTIVE')
+    if (this.refreshBeforeRestore || this.connectionNeedsRefresh()) {
+      throw new Error('ACP connection requires refresh before checkpoint fork')
+    }
+    const connection = this.connection
+    if (connection === undefined || !supportsFork(connection.agentCapabilities)) {
+      throw new AcpForkPreDispatchError('ACP_FORK_UNSUPPORTED')
+    }
+    const mcpServers = this.mcpLease?.servers ?? []
+    const response = await connection.forkSession(
+      sourceSessionId,
+      { cwd: this.options.cwd, mcpServers },
+      signal === undefined ? {} : { signal },
+    )
+    if (
+      typeof response.sessionId !== 'string' ||
+      response.sessionId.trim().length === 0 ||
+      response.sessionId === sourceSessionId
+    ) {
+      throw new Error('ACP_FORK_INVALID_RESPONSE')
+    }
+    this.applySessionSnapshot(response)
+    this.sessionId = response.sessionId
+    this.refreshBeforeRestore = false
+    this.refreshBindingSessionId = undefined
+    return response
+  }
+
   async prompt(
     content: acp.ContentBlock[],
     onUpdate: (notification: AcpSessionNotification) => void,

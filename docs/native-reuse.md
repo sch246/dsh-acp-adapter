@@ -84,7 +84,7 @@ DSH 原生的“本轮改动”摘要依赖原生 Session `tool/result` 事件�
 
 Agent 的 `usage_update` 继续提供上下文占用展示。`session/prompt` 响应中的 token 用量暂不写入 DSH 原生精确统计：尚无跨 Agent 的可靠契约证明这些计数属于本轮还是会话累计，输入计数也可能已包含缓存。恢复、分叉和重启后的累计基线同样不能推测；只有明确这些语义并转换为 DSH 每次请求的互斥输入／缓存桶后，才能启用该统计。
 
-验证场景见 [E2E 指南](../test/e2e/README.md)，发布与回退见 [发布指南](releasing.md)。
+验证场景见 [E2E 指南](../test/e2e/README.md)，发布与回退见 [发布指南](releasing.md)，回合存档点、不可变 Fork 与级联回收架构决策见 [ADR 决策记录](decisions/README.md)（[ADR-0001](decisions/0001-acp-turn-checkpoints-and-reclamation.md)）。
 
 ## Agent 差异与可选预设
 
