@@ -54,7 +54,7 @@ import {
   AntigravityLiveSubagentWriter,
   type AntigravityLiveSubagentWriterDeps,
 } from '../subagent/antigravity-live-writer.ts'
-import type { AcpCheckpointRecordView, AcpRecoveryView } from '../../contract/remote.ts'
+import type { AcpActivityFilterView, AcpCheckpointRecordView, AcpRecoveryView } from '../../contract/remote.ts'
 import { DEFAULT_ACP_CHECKPOINT_POLICY, type AcpCheckpointStoredRecord, type AcpRecoveryState } from '../../persistence/sidecar.ts'
 
 export type ActivityReadStatus = 'owned' | 'binding-pending' | 'denied'
@@ -784,8 +784,37 @@ export async function installInstalledProfileRegistry(
       },
       activityTimeline: {
         snapshot: (sessionId, limit, filter) => sidecar.activitySnapshot(sessionId as never, limit, filter),
+        ...(sidecar.activitySummarySnapshot === undefined
+          ? {}
+          : {
+              summarySnapshot: (sessionId: string, limit: number, filter?: AcpActivityFilterView) =>
+                sidecar.activitySummarySnapshot!(sessionId as never, limit, filter),
+            }),
+        ...(sidecar.activityOpeningSnapshot === undefined
+          ? {}
+          : {
+              openingSnapshot: (sessionId: string, throughRevision: number, filter?: AcpActivityFilterView) =>
+                sidecar.activityOpeningSnapshot!(sessionId as never, throughRevision, filter),
+            }),
         page: (sessionId, afterRevision, limit, filter, throughRevision) =>
           sidecar.activityPage(sessionId as never, afterRevision, limit, filter, throughRevision),
+        ...(sidecar.activitySummaryPage === undefined
+          ? {}
+          : {
+              summaryPage: (
+                sessionId: string,
+                afterRevision: number,
+                limit: number,
+                filter?: AcpActivityFilterView,
+                throughRevision?: number,
+              ) => sidecar.activitySummaryPage!(sessionId as never, afterRevision, limit, filter, throughRevision),
+            }),
+        ...(sidecar.activityDetailAtRevision === undefined
+          ? {}
+          : {
+              detailAtRevision: (sessionId: string, revisionSeq: number) =>
+                sidecar.activityDetailAtRevision!(sessionId as never, revisionSeq),
+            }),
         head: (sessionId, filter) => sidecar.activityHead(sessionId as never, filter),
         subscribe: (sessionId, filter, subscriber) =>
           sidecar.subscribeActivity(sessionId as never, filter ?? {}, subscriber),

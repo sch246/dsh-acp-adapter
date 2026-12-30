@@ -39,6 +39,7 @@ export {
   type AcpPersistedCheckpointStrategy,
 }
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { handoffRecordSchema, type HandoffRecord } from './handoff.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -72,6 +73,15 @@ export const ACP_SIDECAR_AUDIT_QUEUE_LIMIT = 1024 as const
 const ACP_ACTIVITY_PRESENTATION_MAX = 2_048 as const
 export const ACP_ACTIVITY_RAW_MAX = 16_384 as const
 const ACP_ACTIVITY_REF_MAX = 512 as const
+const ACP_ACTIVITY_SUMMARY_INLINE_LIMIT = 16_384 as const
+const ACP_ACTIVITY_PAYLOAD_COMPRESS_MIN_BYTES = 512 as const
+const ACP_ACTIVITY_RAW_OFFLOAD_MIN_BYTES = 1_024 as const
+export const ACP_ACTIVITY_DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024 * 1024
+const ACP_ACTIVITY_DEFAULT_PROTECT_RECENT_MS = 3 * 24 * 60 * 60 * 1000
+const ACP_ACTIVITY_DEFAULT_MAINTENANCE_EVERY_WRITES = 256
+const ACP_ACTIVITY_EXPIRED_DISPLAY_JSON = '{"unavailable":"too-large"}'
+const ACP_ACTIVITY_EXPIRED_RAW_TEXT = '[activity detail expired]'
+const ACP_ACTIVITY_INFLATE_MAX_BYTES = 16 * 1024 * 1024
 
 /** Durable provider dispatch state. A committed `dispatch-uncertain` row is
  * intentionally visible after a host crash; a later request must not silently
@@ -85,6 +95,8 @@ export interface AcpDispatchRecord {
   readonly state: AcpDispatchState
   readonly createdAt: number
   readonly settledAt?: number
+  /** True when persisted provenance JSON existed but failed validation. */
+  readonly provenanceCorrupt?: true
   readonly provenance?: {
     readonly turn: number
     readonly step: number
@@ -124,6 +136,54 @@ export interface AcpActivityRecord {
 export type AcpActivityInput = Omit<AcpActivityRecord, 'activitySeq' | 'revisionSeq'> & {
   readonly activitySeq?: number
   readonly revisionSeq?: number
+}
+
+/** Summary-projected activity row matching the remote wire view without loading deferred payloads. */
+export interface AcpActivitySummaryRecord extends AcpActivityRecord {
+  readonly detailDeferred?: boolean
+  readonly detailPaths?: readonly string[]
+}
+
+export interface AcpLegacyProjectedChildLink {
+  readonly activityId: string
+  readonly rawDetail: string
+}
+
+export interface AcpAntigravityParentAdoptionState {
+  readonly dshSessionId: string
+  readonly acpSessionId: string
+  readonly fileInode: number
+  readonly fileSize: number
+  readonly fileMtimeMs: number
+  readonly updatedAt: number
+}
+
+export interface AcpActivityStorageStats {
+  readonly journalRows: number
+  readonly payloadRows: number
+  readonly inlineDisplayBytes: number
+  readonly inlineRawBytes: number
+  readonly payloadBytes: number
+  readonly totalBytes: number
+  readonly maxPayloadBytes: number
+  readonly legacyInlineRows: number
+}
+
+export interface AcpActivityBudgetResult {
+  readonly trimmedSessions: number
+  readonly evictedDisplayRows: number
+  readonly evictedRawRows: number
+  readonly removedPayloads: number
+  readonly bytesBefore: number
+  readonly bytesAfter: number
+}
+
+export interface AcpActivityMigrationResult {
+  readonly batches: number
+  readonly migratedRows: number
+  readonly remainingLegacyRows: number
+  readonly bytesBefore: number
+  readonly bytesAfter: number
 }
 
 /** Restricts an activity view to one owner/turn anchor.  Both fields are
@@ -190,7 +250,11 @@ export interface AcpManagedModelTurn {
   /** Zero until this model completes a successful response. */
   readonly ordinal: number
   readonly failureOrdinal?: number | null
+  /** Unfiltered persisted failure ordinal (remains set even after UI failure acknowledgement). */
+  readonly rawFailureOrdinal?: number | null
   readonly cancelledOrdinal?: number | null
+  /** Ordinal whose turn settled with ambiguous model attribution (e.g. mid-turn drift). */
+  readonly ambiguousOrdinal?: number | null
   /** Occupancy from this exact successful prompt, or null when none was observed. */
   readonly used: number | null
   /** Most recent window observed on this model in this binding. */
@@ -543,6 +607,17 @@ export interface AcpSidecar {
    * @param entry - 待落盘记录；`time` 缺省时由 store 时钟补齐。
    */
   append(sessionId: SessionId, entry: AcpSidecarEntryInput): Promise<void>
+  /** Atomically persist an updated binding head together with a conservative managed-model outcome guard. */
+  commitBindingWithManagedGuard?(
+    sessionId: SessionId,
+    binding: AcpBindingData,
+    guard?: {
+      readonly bindingKey: string
+      readonly model: string
+      readonly ordinal: number
+      readonly outcome: 'ambiguous' | 'failed'
+    },
+  ): Promise<void>
   /** Commit a confirmed cwd fork against its exact durable parent and fork intent. */
   commitDirectoryFork(
     sessionId: SessionId,
@@ -556,6 +631,8 @@ export interface AcpSidecar {
   settleDispatch(sessionId: SessionId, key: string, settledAt?: number): Promise<void>
   /** Read a dispatch ledger row after restart. */
   readDispatch(sessionId: SessionId, key: string): Promise<AcpDispatchRecord | undefined>
+  /** Read the most recent dispatch ledger row for a session (by creation order). */
+  readLatestDispatch(sessionId: SessionId): Promise<AcpDispatchRecord | undefined>
   hasUncertainDispatch(sessionId: SessionId): Promise<boolean>
   /** Clear a user-reviewed dispatch, or an exact key proven not to have crossed the RPC boundary. */
   clearDispatch(sessionId: SessionId, key?: string): Promise<void>
@@ -565,7 +642,7 @@ export interface AcpSidecar {
     bindingKey: string,
     model: string,
     ordinal: number,
-    outcome: 'failed' | 'cancelled',
+    outcome: 'failed' | 'cancelled' | 'ambiguous',
   ): Promise<void>
   clearManagedModelFailures(sessionId: SessionId, bindingKey: string, throughOrdinal: number): Promise<void>
   readManagedModelTurns(sessionId: SessionId, bindingKey: string): Promise<AcpManagedModelTurn[]>
@@ -577,6 +654,18 @@ export interface AcpSidecar {
     limit?: number,
     filter?: AcpActivityFilter,
   ): Promise<readonly AcpActivityRecord[]>
+  /** Summary-projected opening snapshot; skips hydrating deferred detail payloads. */
+  activitySummarySnapshot?(
+    sessionId: SessionId,
+    limit?: number,
+    filter?: AcpActivityFilter,
+  ): Promise<readonly AcpActivitySummaryRecord[]>
+  /** Complete current-state summary projection through a fixed revision head (unbounded by page limit). */
+  activityOpeningSnapshot?(
+    sessionId: SessionId,
+    throughRevision: number,
+    filter?: AcpActivityFilter,
+  ): Promise<readonly AcpActivitySummaryRecord[]>
   /** Bounded activity revisions after a durable revision cursor. */
   activityPage(
     sessionId: SessionId,
@@ -585,8 +674,30 @@ export interface AcpSidecar {
     filter?: AcpActivityFilter,
     throughRevision?: number,
   ): Promise<readonly AcpActivityRecord[]>
+  /** Summary-projected revision page; skips hydrating deferred detail payloads. */
+  activitySummaryPage?(
+    sessionId: SessionId,
+    afterSeq: number,
+    limit?: number,
+    filter?: AcpActivityFilter,
+    throughRevision?: number,
+  ): Promise<readonly AcpActivitySummaryRecord[]>
+  /** Exact immutable revision with full hydrated display/raw detail. */
+  activityDetailAtRevision?(sessionId: SessionId, revisionSeq: number): Promise<AcpActivityRecord | undefined>
+  /** Narrow delegated-row lookup for legacy subagent child projection links. */
+  listLegacyProjectedChildLinks?(sessionId: SessionId): Promise<readonly AcpLegacyProjectedChildLink[]>
   /** Current durable activity head. */
   activityHead(sessionId: SessionId, filter?: AcpActivityFilter): Promise<number>
+  /** Activity payload storage metrics and budget/migration maintenance. */
+  activityStorageStats?(): AcpActivityStorageStats
+  enforceActivityStorageBudget?(options?: {
+    readonly protectSessionId?: string
+    readonly maxSessions?: number
+  }): AcpActivityBudgetResult
+  migrateActivityPayloads?(options?: {
+    readonly batchSize?: number
+    readonly maxBatches?: number
+  }): AcpActivityMigrationResult
   /**
    * Read-only ownership proof for a cold activity source. A session is trusted
    * only when it has a valid persisted ACP binding or an activity row whose
@@ -672,6 +783,10 @@ export interface AcpSidecar {
   listLiveSubagentChildren(parentDshSessionId?: string): AcpLiveSubagentChildRecord[]
   readAgyMainSyncState(dshSessionId: string): AcpAgyMainSyncState | undefined
   writeAgyMainSyncState(record: AcpAgyMainSyncStateInput): AcpAgyMainSyncState
+  getAntigravityParentAdoption?(dshSessionId: string): AcpAntigravityParentAdoptionState | undefined
+  upsertAntigravityParentAdoption?(
+    record: Omit<AcpAntigravityParentAdoptionState, 'updatedAt'> & { readonly updatedAt?: number },
+  ): AcpAntigravityParentAdoptionState
   /**
    * 落齐非审批审计队列：排队记录批量事务落库后做一轮 WAL checkpoint
    * （PASSIVE）并复 chmod wal/shm。生产接线：AcpAgent turn 收束与 dispose 前调用；
@@ -745,6 +860,12 @@ export interface AcpSidecarOptions {
   readonly warn?: ((message: string) => void) | undefined
   /** 非审批审计队列上限（默认 {@link ACP_SIDECAR_AUDIT_QUEUE_LIMIT}；测试注入小队列）。 */
   readonly queueLimit?: number | undefined
+  /** Maximum activity payload bytes retained before oldest sessions' detail payloads are expired (0 disables). */
+  readonly activityMaxPayloadBytes?: number | undefined
+  /** Minimum recency window protected from soft budget eviction unless hard ceiling is exceeded. */
+  readonly activityProtectRecentMs?: number | undefined
+  /** Number of activity writes between automatic budget checks. */
+  readonly activityMaintenanceEveryWrites?: number | undefined
 }
 
 /**
@@ -936,6 +1057,11 @@ interface BindingRow {
 
 interface ActivityRow {
   readonly display_detail?: unknown
+  readonly display_payload_hash?: unknown
+  readonly raw_payload_hash?: unknown
+  readonly display_chars?: unknown
+  readonly raw_chars?: unknown
+  readonly detail_paths_json?: unknown
   readonly content_index?: unknown
   readonly dsh_session_id?: unknown
   readonly activity_id?: unknown
@@ -988,6 +1114,7 @@ CREATE TABLE IF NOT EXISTS managed_model_turns (
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   failure_ordinal INTEGER,
   cancelled_ordinal INTEGER,
+  ambiguous_ordinal INTEGER,
   used INTEGER,
   size INTEGER,
   cost_amount REAL,
@@ -1083,6 +1210,18 @@ CREATE INDEX IF NOT EXISTS activity_session_id_revision_desc
   ON activity_journal(dsh_session_id, activity_id, revision_seq DESC);
 CREATE INDEX IF NOT EXISTS activity_session_anchor_id_revision_desc
   ON activity_journal(dsh_session_id, prompt_anchor_message_id, activity_id, revision_seq DESC);
+CREATE INDEX IF NOT EXISTS activity_session_activity_seq_desc
+  ON activity_journal(dsh_session_id, activity_seq DESC);
+CREATE INDEX IF NOT EXISTS activity_session_delegated
+  ON activity_journal(dsh_session_id, activity_id, revision_seq DESC) WHERE kind = 'delegated';
+CREATE TABLE IF NOT EXISTS activity_payloads (
+  dsh_session_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  codec TEXT NOT NULL,
+  original_chars INTEGER NOT NULL,
+  payload BLOB NOT NULL,
+  PRIMARY KEY (dsh_session_id, payload_hash)
+) STRICT;
 CREATE TABLE IF NOT EXISTS live_subagent_children (
   vendor_child_id TEXT PRIMARY KEY,
   dsh_child_session_id TEXT NOT NULL UNIQUE,
@@ -1107,6 +1246,14 @@ CREATE TABLE IF NOT EXISTS antigravity_main_sync_state (
   dsh_session_id TEXT PRIMARY KEY,
   acp_session_id TEXT NOT NULL,
   last_synced_step_index INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS antigravity_parent_adoption_state (
+  dsh_session_id TEXT PRIMARY KEY,
+  acp_session_id TEXT NOT NULL,
+  file_inode INTEGER NOT NULL,
+  file_size INTEGER NOT NULL,
+  file_mtime_ms INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
 `
@@ -1141,7 +1288,15 @@ const ACTIVITY_JOURNAL_BASE_COLUMNS = [
   'raw_detail',
   'raw_detail_ref',
 ] as const
-const ACTIVITY_JOURNAL_OPTIONAL_COLUMNS = ['content_index', 'display_detail'] as const
+const ACTIVITY_JOURNAL_OPTIONAL_COLUMNS = [
+  'content_index',
+  'display_detail',
+  'display_payload_hash',
+  'raw_payload_hash',
+  'display_chars',
+  'raw_chars',
+  'detail_paths_json',
+] as const
 
 function tableColumns(db: DatabaseSync, table: string): Set<string> {
   return new Set(
@@ -1167,7 +1322,15 @@ function ensureColumns(db: DatabaseSync, table: string, definitions: Readonly<Re
 }
 
 function ensureActivityJournalOptionalColumns(db: DatabaseSync): void {
-  ensureColumns(db, 'activity_journal', { display_detail: 'TEXT', content_index: 'INTEGER' })
+  ensureColumns(db, 'activity_journal', {
+    display_detail: 'TEXT',
+    content_index: 'INTEGER',
+    display_payload_hash: 'TEXT',
+    raw_payload_hash: 'TEXT',
+    display_chars: 'INTEGER',
+    raw_chars: 'INTEGER',
+    detail_paths_json: 'TEXT',
+  })
 }
 
 function ensureActivityJournalIndexes(db: DatabaseSync): void {
@@ -1181,6 +1344,16 @@ function ensureActivityJournalIndexes(db: DatabaseSync): void {
       name: 'activity_session_anchor_id_revision_desc',
       create:
         'CREATE INDEX IF NOT EXISTS activity_session_anchor_id_revision_desc ON activity_journal(dsh_session_id, prompt_anchor_message_id, activity_id, revision_seq DESC)',
+    },
+    {
+      name: 'activity_session_activity_seq_desc',
+      create:
+        'CREATE INDEX IF NOT EXISTS activity_session_activity_seq_desc ON activity_journal(dsh_session_id, activity_seq DESC)',
+    },
+    {
+      name: 'activity_session_delegated',
+      create:
+        "CREATE INDEX IF NOT EXISTS activity_session_delegated ON activity_journal(dsh_session_id, activity_id, revision_seq DESC) WHERE kind = 'delegated'",
     },
   ] as const
   const findOwner = db.prepare("SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?")
@@ -1216,18 +1389,48 @@ function copyLegacyActivityRows(db: DatabaseSync): number {
   const insert = db.prepare(
     `INSERT OR IGNORE INTO activity_journal (${targetColumns.join(', ')}) VALUES (${targetColumns.map(() => '?').join(', ')})`,
   )
+  const selectColumns = [...new Set([...targetColumns, 'display_payload_hash', 'raw_payload_hash'])]
   const selectExisting = db.prepare(
-    `SELECT ${targetColumns.join(', ')} FROM activity_journal WHERE dsh_session_id = ? AND revision_seq = ?`,
+    `SELECT ${selectColumns.join(', ')} FROM activity_journal WHERE dsh_session_id = ? AND revision_seq = ?`,
   )
+  const resolvePayload = createPayloadResolver(db)
   let conflicts = 0
   for (const row of rows) {
     const values = targetColumns.map((column) => row[column] ?? null) as SQLInputValue[]
     insert.run(...values)
     const existing = selectExisting.get(row.dsh_session_id ?? null, row.revision_seq ?? null) as
-      Record<string, SQLOutputValue> | undefined
-    if (existing === undefined || !targetColumns.every((column, index) => Object.is(existing[column], values[index]))) {
+      | Record<string, SQLOutputValue>
+      | undefined
+    if (existing === undefined) {
       conflicts += 1
+      continue
     }
+    const sid = typeof existing.dsh_session_id === 'string' ? existing.dsh_session_id : undefined
+    const matched = targetColumns.every((column, index) => {
+      const existingVal = existing[column]
+      const incomingVal = values[index]
+      if (Object.is(existingVal, incomingVal)) return true
+      if (
+        column === 'display_detail' &&
+        existingVal === null &&
+        typeof incomingVal === 'string' &&
+        sid !== undefined &&
+        typeof existing.display_payload_hash === 'string'
+      ) {
+        return resolvePayload(sid, existing.display_payload_hash) === incomingVal
+      }
+      if (
+        column === 'raw_detail' &&
+        existingVal === null &&
+        typeof incomingVal === 'string' &&
+        sid !== undefined &&
+        typeof existing.raw_payload_hash === 'string'
+      ) {
+        return resolvePayload(sid, existing.raw_payload_hash) === incomingVal
+      }
+      return false
+    })
+    if (!matched) conflicts += 1
   }
   return conflicts
 }
@@ -1239,6 +1442,10 @@ class SidecarStore implements AcpSidecar {
   private readonly now: () => number
   private readonly warn: (message: string) => void
   private readonly queueLimit: number
+  private readonly activityMaxPayloadBytes: number
+  private readonly activityProtectRecentMs: number
+  private readonly activityMaintenanceEveryWrites: number
+  private activityWritesSinceMaintenance = 0
   /** 懒开库（读路径不建库；首个写/显式 flush 需要落库时才建）。 */
   private db: DatabaseSync | undefined
   private stmtInsert: StatementSync | undefined
@@ -1254,6 +1461,7 @@ class SidecarStore implements AcpSidecar {
   private stmtGetOptionSnapshot: StatementSync | undefined
   private stmtUpsertOptionSnapshot: StatementSync | undefined
   private stmtGetDispatch: StatementSync | undefined
+  private stmtGetLatestDispatch: StatementSync | undefined
   private stmtInsertDispatch: StatementSync | undefined
   private stmtSettleDispatch: StatementSync | undefined
   private stmtClearDispatch: StatementSync | undefined
@@ -1262,8 +1470,14 @@ class SidecarStore implements AcpSidecar {
   private stmtActivityInsert: StatementSync | undefined
   private stmtActivityUpdate: StatementSync | undefined
   private stmtActivityList: StatementSync | undefined
+  private stmtActivityOpening: StatementSync | undefined
   private stmtActivityPage: StatementSync | undefined
+  private stmtActivityDetailAtRev: StatementSync | undefined
   private stmtActivityHead: StatementSync | undefined
+  private stmtActivityMaxSeq: StatementSync | undefined
+  private stmtActivityPayloadInsert: StatementSync | undefined
+  private stmtActivityPayloadGet: StatementSync | undefined
+  private stmtActivityLegacyDelegated: StatementSync | undefined
   private stmtGetRecoveryState: StatementSync | undefined
   private stmtUpsertRecoveryState: StatementSync | undefined
   private stmtGetMemberModelSelection: StatementSync | undefined
@@ -1275,6 +1489,8 @@ class SidecarStore implements AcpSidecar {
   private stmtLiveChildUpsert: StatementSync | undefined
   private stmtAgyMainSyncGet: StatementSync | undefined
   private stmtAgyMainSyncUpsert: StatementSync | undefined
+  private stmtAgyParentAdoptionGet: StatementSync | undefined
+  private stmtAgyParentAdoptionUpsert: StatementSync | undefined
   private queue: QueuedAudit[] = []
   private readonly uncommittedWithdrawals: UncommittedWithdrawals
   private queueDrainScheduled = false
@@ -1300,6 +1516,15 @@ class SidecarStore implements AcpSidecar {
     )
     this.warn = options.warn ?? ((): void => undefined)
     this.queueLimit = options.queueLimit ?? ACP_SIDECAR_AUDIT_QUEUE_LIMIT
+    this.activityMaxPayloadBytes = resolveConfiguredMaxPayloadBytes(options.activityMaxPayloadBytes)
+    this.activityProtectRecentMs = Math.max(
+      0,
+      options.activityProtectRecentMs ?? ACP_ACTIVITY_DEFAULT_PROTECT_RECENT_MS,
+    )
+    this.activityMaintenanceEveryWrites = Math.max(
+      1,
+      Math.floor(options.activityMaintenanceEveryWrites ?? ACP_ACTIVITY_DEFAULT_MAINTENANCE_EVERY_WRITES),
+    )
   }
 
   private get dbPath(): string {
@@ -1332,7 +1557,10 @@ class SidecarStore implements AcpSidecar {
       ensureColumns(db, 'recovery_states', { last_attempt_at: 'INTEGER', last_user_action: 'TEXT' })
       ensureColumns(db, 'dispatch_ledger', { provenance: 'TEXT' })
       ensureColumns(db, 'managed_model_intents', { revision: 'INTEGER NOT NULL DEFAULT 1' })
-      ensureColumns(db, 'managed_model_turns', { cancelled_ordinal: 'INTEGER' })
+      ensureColumns(db, 'managed_model_turns', {
+        cancelled_ordinal: 'INTEGER',
+        ambiguous_ordinal: 'INTEGER',
+      })
       ensureColumns(db, 'member_model_selections', { session_seq: 'INTEGER', native_selection_key: 'TEXT' })
       let activityLegacyConflictCount = 0
       const activitySql = (
@@ -1418,6 +1646,7 @@ class SidecarStore implements AcpSidecar {
         }
       }
       ensureActivityJournalOptionalColumns(db)
+      ensureActivityJournalIndexes(db)
       if (activityLegacyConflictCount > 0) {
         this.warn(
           `dsh-acp sidecar: retained ${String(activityLegacyConflictCount)} conflicting legacy activity journal row(s); original rows remain available`,
@@ -1455,6 +1684,9 @@ class SidecarStore implements AcpSidecar {
       'INSERT INTO option_snapshots (dsh_session_id, time, payload) VALUES (?, ?, ?) ON CONFLICT(dsh_session_id) DO UPDATE SET time = excluded.time, payload = excluded.payload',
     )
     this.stmtGetDispatch = db.prepare('SELECT * FROM dispatch_ledger WHERE dsh_session_id = ? AND dispatch_key = ?')
+    this.stmtGetLatestDispatch = db.prepare(
+      'SELECT * FROM dispatch_ledger WHERE dsh_session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    )
     this.stmtInsertDispatch = db.prepare(
       'INSERT INTO dispatch_ledger (dsh_session_id, dispatch_key, provider, model, state, created_at, settled_at, provenance) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)',
     )
@@ -1467,17 +1699,71 @@ class SidecarStore implements AcpSidecar {
       'SELECT * FROM activity_journal WHERE dsh_session_id = ? AND activity_id = ? ORDER BY revision_seq DESC LIMIT 1',
     )
     this.stmtActivityInsert = db.prepare(
-      'INSERT INTO activity_journal (dsh_session_id, activity_id, owner_dsh_session_id, prompt_anchor_message_id, activity_seq, revision_seq, time, kind, status, presentation, raw_detail, raw_detail_ref, content_index, display_detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      `INSERT INTO activity_journal (
+        dsh_session_id, activity_id, owner_dsh_session_id, prompt_anchor_message_id,
+        activity_seq, revision_seq, time, kind, status, presentation,
+        raw_detail, raw_detail_ref, content_index, display_detail,
+        display_payload_hash, raw_payload_hash, display_chars, raw_chars, detail_paths_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     this.stmtActivityUpdate = this.stmtActivityInsert
     this.stmtActivityList = db.prepare(
-      'SELECT * FROM (SELECT activity_journal.*, ROW_NUMBER() OVER (PARTITION BY activity_id ORDER BY revision_seq DESC) AS latest_row FROM activity_journal WHERE dsh_session_id = ?) WHERE latest_row = 1 ORDER BY activity_seq ASC LIMIT ?',
+      `WITH latest AS (
+        SELECT MAX(revision_seq) AS max_rev
+        FROM activity_journal
+        WHERE dsh_session_id = ?
+        GROUP BY activity_id
+      )
+      SELECT a.*
+      FROM latest
+      CROSS JOIN activity_journal a
+        ON a.dsh_session_id = ? AND a.revision_seq = latest.max_rev
+      ORDER BY a.activity_seq ASC
+      LIMIT ?`,
+    )
+    this.stmtActivityOpening = db.prepare(
+      `WITH latest AS (
+        SELECT MAX(revision_seq) AS max_rev
+        FROM activity_journal
+        WHERE dsh_session_id = ? AND revision_seq <= ?
+        GROUP BY activity_id
+      )
+      SELECT a.*
+      FROM latest
+      CROSS JOIN activity_journal a
+        ON a.dsh_session_id = ? AND a.revision_seq = latest.max_rev
+      ORDER BY a.activity_seq ASC`,
     )
     this.stmtActivityPage = db.prepare(
       'SELECT * FROM activity_journal WHERE dsh_session_id = ? AND revision_seq > ? ORDER BY revision_seq ASC LIMIT ?',
     )
+    this.stmtActivityDetailAtRev = db.prepare(
+      'SELECT * FROM activity_journal WHERE dsh_session_id = ? AND revision_seq = ? LIMIT 1',
+    )
     this.stmtActivityHead = db.prepare(
       'SELECT COALESCE(MAX(revision_seq), 0) AS head FROM activity_journal WHERE dsh_session_id = ?',
+    )
+    this.stmtActivityMaxSeq = db.prepare(
+      'SELECT COALESCE(MAX(activity_seq), 0) AS head FROM activity_journal WHERE dsh_session_id = ?',
+    )
+    this.stmtActivityPayloadInsert = db.prepare(
+      'INSERT OR IGNORE INTO activity_payloads (dsh_session_id, payload_hash, codec, original_chars, payload) VALUES (?, ?, ?, ?, ?)',
+    )
+    this.stmtActivityPayloadGet = db.prepare(
+      'SELECT codec, payload FROM activity_payloads WHERE dsh_session_id = ? AND payload_hash = ?',
+    )
+    this.stmtActivityLegacyDelegated = db.prepare(
+      `WITH latest AS (
+        SELECT MAX(revision_seq) AS max_rev
+        FROM activity_journal
+        WHERE dsh_session_id = ? AND kind = 'delegated'
+        GROUP BY activity_id
+      )
+      SELECT a.activity_id, a.raw_detail, a.raw_payload_hash
+      FROM latest
+      CROSS JOIN activity_journal a
+        ON a.dsh_session_id = ? AND a.revision_seq = latest.max_rev
+      ORDER BY a.activity_seq ASC`,
     )
     this.stmtGetRecoveryState = db.prepare('SELECT * FROM recovery_states WHERE dsh_session_id = ?')
     this.stmtUpsertRecoveryState = db.prepare(
@@ -1503,6 +1789,17 @@ class SidecarStore implements AcpSidecar {
       ON CONFLICT(dsh_session_id) DO UPDATE SET
         acp_session_id = excluded.acp_session_id,
         last_synced_step_index = excluded.last_synced_step_index,
+        updated_at = excluded.updated_at`)
+    this.stmtAgyParentAdoptionGet = db.prepare(
+      'SELECT dsh_session_id, acp_session_id, file_inode, file_size, file_mtime_ms, updated_at FROM antigravity_parent_adoption_state WHERE dsh_session_id = ?',
+    )
+    this.stmtAgyParentAdoptionUpsert = db.prepare(`INSERT INTO antigravity_parent_adoption_state (dsh_session_id, acp_session_id, file_inode, file_size, file_mtime_ms, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(dsh_session_id) DO UPDATE SET
+        acp_session_id = excluded.acp_session_id,
+        file_inode = excluded.file_inode,
+        file_size = excluded.file_size,
+        file_mtime_ms = excluded.file_mtime_ms,
         updated_at = excluded.updated_at`)
     this.stmtLiveChildUpsert = db.prepare(`INSERT INTO live_subagent_children (
       vendor_child_id, dsh_child_session_id, parent_dsh_session_id, root_acp_session_id,
@@ -1942,6 +2239,52 @@ class SidecarStore implements AcpSidecar {
     }
   }
 
+  async commitBindingWithManagedGuard(
+    sessionId: SessionId,
+    binding: AcpBindingData,
+    guard?: {
+      readonly bindingKey: string
+      readonly model: string
+      readonly ordinal: number
+      readonly outcome: 'ambiguous' | 'failed'
+    },
+  ): Promise<void> {
+    assertSafeSessionId(sessionId)
+    if (guard !== undefined) {
+      if (
+        !guard.model ||
+        guard.model.length > ACP_CONFIG_IDENTIFIER_MAX ||
+        !Number.isSafeInteger(guard.ordinal) ||
+        guard.ordinal <= 0 ||
+        !guard.bindingKey ||
+        guard.bindingKey.length > ACP_MEMBER_BINDING_KEY_MAX
+      )
+        throw new TypeError('Invalid ACP managed model outcome guard')
+    }
+    if (this.queue.length > 0) this.drainQueue()
+    const stamped: StampedEntry = {
+      kind: 'binding',
+      time: this.now(),
+      data: binding,
+    }
+    this.transaction(() => {
+      this.insertInTransaction(sessionId as string, stamped)
+      if (guard !== undefined) {
+        const column = guard.outcome === 'failed' ? 'failure_ordinal' : 'ambiguous_ordinal'
+        this.ensureDb()
+          .prepare(
+            `
+          INSERT INTO managed_model_turns (dsh_session_id, binding_key, model, ordinal, ${column})
+          VALUES (?, ?, ?, 0, ?)
+          ON CONFLICT (dsh_session_id, binding_key, model) DO UPDATE SET ${column} = excluded.${column}
+          WHERE excluded.${column} > COALESCE(managed_model_turns.${column}, 0)
+        `,
+          )
+          .run(sessionId, guard.bindingKey, guard.model, guard.ordinal)
+      }
+    })
+  }
+
   async commitDirectoryFork(
     sessionId: SessionId,
     parent: AcpBindingData,
@@ -2102,6 +2445,71 @@ class SidecarStore implements AcpSidecar {
     )
   }
 
+  private parseDispatchRow(
+    row:
+      | {
+          dsh_session_id?: unknown
+          dispatch_key?: unknown
+          provider?: unknown
+          model?: unknown
+          state?: unknown
+          created_at?: unknown
+          settled_at?: unknown
+          provenance?: unknown
+        }
+      | undefined,
+  ): AcpDispatchRecord | undefined {
+    if (
+      row === undefined ||
+      typeof row.dsh_session_id !== 'string' ||
+      typeof row.dispatch_key !== 'string' ||
+      typeof row.provider !== 'string' ||
+      typeof row.model !== 'string' ||
+      (row.state !== 'dispatch-uncertain' && row.state !== 'settled') ||
+      typeof row.created_at !== 'number'
+    )
+      return undefined
+    let provenance: AcpDispatchRecord['provenance']
+    let provenanceCorrupt = false
+    if (row.provenance !== null && row.provenance !== undefined) {
+      if (typeof row.provenance !== 'string') {
+        provenanceCorrupt = true
+      } else {
+        try {
+          const parsed = JSON.parse(row.provenance)
+          if (isPlainObject(parsed)) {
+            if (
+              parsed.confirmedAgentModel !== undefined &&
+              (typeof parsed.confirmedAgentModel !== 'string' ||
+                !parsed.confirmedAgentModel ||
+                parsed.confirmedAgentModel.length > ACP_CONFIG_IDENTIFIER_MAX)
+            ) {
+              delete parsed.confirmedAgentModel
+              provenanceCorrupt = true
+            }
+            provenance = parsed as AcpDispatchRecord['provenance']
+          } else {
+            provenanceCorrupt = true
+          }
+        } catch {
+          /* malformed provenance is omitted from diagnostics, but marked corrupt for fail-closed checks */
+          provenanceCorrupt = true
+        }
+      }
+    }
+    return {
+      key: row.dispatch_key,
+      dshSessionId: row.dsh_session_id,
+      provider: row.provider,
+      model: row.model,
+      state: row.state,
+      createdAt: row.created_at,
+      ...(typeof row.settled_at === 'number' ? { settledAt: row.settled_at } : {}),
+      ...(provenanceCorrupt ? { provenanceCorrupt: true as const } : {}),
+      ...(provenance === undefined ? {} : { provenance }),
+    }
+  }
+
   readDispatch(dshSessionId: SessionId, key: string): Promise<AcpDispatchRecord | undefined> {
     assertSafeSessionId(dshSessionId)
     const row =
@@ -2119,44 +2527,27 @@ class SidecarStore implements AcpSidecar {
                 provenance?: unknown
               }
             | undefined)
-    if (
-      row === undefined ||
-      typeof row.dsh_session_id !== 'string' ||
-      typeof row.dispatch_key !== 'string' ||
-      typeof row.provider !== 'string' ||
-      typeof row.model !== 'string' ||
-      (row.state !== 'dispatch-uncertain' && row.state !== 'settled') ||
-      typeof row.created_at !== 'number'
-    )
-      return Promise.resolve(undefined)
-    let provenance: AcpDispatchRecord['provenance']
-    if (typeof row.provenance === 'string') {
-      try {
-        const parsed = JSON.parse(row.provenance)
-        if (isPlainObject(parsed)) {
-          if (
-            parsed.confirmedAgentModel !== undefined &&
-            (typeof parsed.confirmedAgentModel !== 'string' ||
-              !parsed.confirmedAgentModel ||
-              parsed.confirmedAgentModel.length > ACP_CONFIG_IDENTIFIER_MAX)
-          )
-            delete parsed.confirmedAgentModel
-          provenance = parsed as AcpDispatchRecord['provenance']
-        }
-      } catch {
-        /* malformed provenance is omitted from diagnostics */
-      }
-    }
-    return Promise.resolve({
-      key: row.dispatch_key,
-      dshSessionId: row.dsh_session_id,
-      provider: row.provider,
-      model: row.model,
-      state: row.state,
-      createdAt: row.created_at,
-      ...(typeof row.settled_at === 'number' ? { settledAt: row.settled_at } : {}),
-      ...(provenance === undefined ? {} : { provenance }),
-    })
+    return Promise.resolve(this.parseDispatchRow(row))
+  }
+
+  readLatestDispatch(dshSessionId: SessionId): Promise<AcpDispatchRecord | undefined> {
+    assertSafeSessionId(dshSessionId)
+    const row =
+      this.openIfExists() === undefined
+        ? undefined
+        : (this.stmtGetLatestDispatch?.get(dshSessionId) as
+            | {
+                dsh_session_id?: unknown
+                dispatch_key?: unknown
+                provider?: unknown
+                model?: unknown
+                state?: unknown
+                created_at?: unknown
+                settled_at?: unknown
+                provenance?: unknown
+              }
+            | undefined)
+    return Promise.resolve(this.parseDispatchRow(row))
   }
 
   async clearDispatch(dshSessionId: SessionId, key?: string): Promise<void> {
@@ -2203,11 +2594,27 @@ class SidecarStore implements AcpSidecar {
       record.rawDetail === undefined
         ? undefined
         : boundedActivityText(redactActivityDetail(record.rawDetail), ACP_ACTIVITY_RAW_MAX)
+    const effectiveRawDetail = rawDetail === undefined ? undefined : redactActivityDetail(rawDetail)
     const rawDetailRef = boundedActivityText(record.rawDetailRef, ACP_ACTIVITY_REF_MAX)
+    const displayJson = display === undefined ? undefined : JSON.stringify(display)
+    const displayChars = displayJson === undefined ? 0 : displayJson.length
+    const rawChars = effectiveRawDetail === undefined ? 0 : effectiveRawDetail.length
+    const detailPathsJson = extractDetailPathsJson(display)
     const db = this.ensureDb()
     db.exec('BEGIN IMMEDIATE')
     try {
       const existing = this.stmtActivityGet?.get(record.dshSessionId, record.activityId) as ActivityRow | undefined
+      const displayPayloadHash =
+        displayJson === undefined ? null : this.storeActivityPayload(record.dshSessionId, displayJson)
+      let inlineRawDetail: string | null = null
+      let rawPayloadHash: string | null = null
+      if (effectiveRawDetail !== undefined) {
+        if (Buffer.byteLength(effectiveRawDetail, 'utf8') > ACP_ACTIVITY_RAW_OFFLOAD_MIN_BYTES) {
+          rawPayloadHash = this.storeActivityPayload(record.dshSessionId, effectiveRawDetail)
+        } else {
+          inlineRawDetail = effectiveRawDetail
+        }
+      }
       if (existing !== undefined) {
         const current = rowToActivity(existing)
         if (current === undefined) throw new Error(`ACP_ACTIVITY_CORRUPT: activity ${record.activityId} is malformed`)
@@ -2234,13 +2641,23 @@ class SidecarStore implements AcpSidecar {
           record.kind,
           record.status,
           presentation,
-          rawDetail ?? null,
+          inlineRawDetail,
           rawDetailRef ?? null,
           current.contentIndex ?? null,
-          display === undefined ? null : JSON.stringify(display),
+          null,
+          displayPayloadHash,
+          rawPayloadHash,
+          displayChars,
+          rawChars,
+          detailPathsJson,
         )
         db.exec('COMMIT')
-        const { display: _previousDisplay, ...previous } = current
+        const {
+          display: _previousDisplay,
+          rawDetail: _previousRawDetail,
+          rawDetailRef: _previousRawDetailRef,
+          ...previous
+        } = current
         const committed = {
           ...previous,
           ...(display === undefined ? {} : { display }),
@@ -2248,18 +2665,17 @@ class SidecarStore implements AcpSidecar {
           time: record.time,
           status: record.status,
           presentation,
-          ...(rawDetail === undefined ? {} : { rawDetail }),
+          ...(effectiveRawDetail === undefined ? {} : { rawDetail: effectiveRawDetail }),
           ...(rawDetailRef === undefined ? {} : { rawDetailRef }),
         }
         this.notifyActivitySubscribers(committed)
+        if (displayPayloadHash !== null || rawPayloadHash !== null || inlineRawDetail !== null) {
+          this.maybeRunActivityBudgetMaintenance(record.dshSessionId)
+        }
         return committed
       }
       const firstSeenHead = Number(
-        (
-          db
-            .prepare('SELECT COALESCE(MAX(activity_seq), 0) AS head FROM activity_journal WHERE dsh_session_id = ?')
-            .get(record.dshSessionId) as { head?: number | bigint } | undefined
-        )?.head ?? 0,
+        (this.stmtActivityMaxSeq?.get(record.dshSessionId) as { head?: number | bigint } | undefined)?.head ?? 0,
       )
       const revisionHead = Number(
         (this.stmtActivityHead?.get(record.dshSessionId) as { head?: number | bigint } | undefined)?.head ?? 0,
@@ -2277,10 +2693,15 @@ class SidecarStore implements AcpSidecar {
         record.kind,
         record.status,
         presentation,
-        rawDetail ?? null,
+        inlineRawDetail,
         rawDetailRef ?? null,
         record.contentIndex ?? null,
-        display === undefined ? null : JSON.stringify(display),
+        null,
+        displayPayloadHash,
+        rawPayloadHash,
+        displayChars,
+        rawChars,
+        detailPathsJson,
       )
       db.exec('COMMIT')
       const committed = {
@@ -2296,10 +2717,13 @@ class SidecarStore implements AcpSidecar {
         kind: record.kind,
         status: record.status,
         presentation,
-        ...(rawDetail === undefined ? {} : { rawDetail }),
+        ...(effectiveRawDetail === undefined ? {} : { rawDetail: effectiveRawDetail }),
         ...(rawDetailRef === undefined ? {} : { rawDetailRef }),
       }
       this.notifyActivitySubscribers(committed)
+      if (displayPayloadHash !== null || rawPayloadHash !== null || inlineRawDetail !== null) {
+        this.maybeRunActivityBudgetMaintenance(record.dshSessionId)
+      }
       return committed
     } catch (error) {
       try {
@@ -2308,6 +2732,32 @@ class SidecarStore implements AcpSidecar {
         /* best effort */
       }
       throw error
+    }
+  }
+
+  private storeActivityPayload(sessionId: string, text: string): string {
+    const encoded = encodeActivityPayload(text)
+    this.stmtActivityPayloadInsert?.run(sessionId, encoded.hash, encoded.codec, encoded.originalChars, encoded.payload)
+    return encoded.hash
+  }
+
+  private resolveActivityPayload(sessionId: string, payloadHash: string): string | undefined {
+    const row = this.stmtActivityPayloadGet?.get(sessionId, payloadHash) as
+      | { codec?: unknown; payload?: unknown }
+      | undefined
+    if (row === undefined) return undefined
+    return decodeActivityPayload(row.codec, row.payload)
+  }
+
+  private maybeRunActivityBudgetMaintenance(protectSessionId: string): void {
+    if (this.activityMaxPayloadBytes <= 0) return
+    this.activityWritesSinceMaintenance += 1
+    if (this.activityWritesSinceMaintenance < this.activityMaintenanceEveryWrites) return
+    this.activityWritesSinceMaintenance = 0
+    try {
+      this.enforceActivityStorageBudget({ protectSessionId, maxSessions: 16 })
+    } catch (error) {
+      this.warn(`dsh-acp sidecar: activity storage maintenance failed (${errorMessage(error)})`)
     }
   }
 
@@ -2322,11 +2772,69 @@ class SidecarStore implements AcpSidecar {
     try {
       const db = this.openIfExists()
       if (db === undefined) return Promise.resolve([])
+      const clamped = Math.min(limit, 200)
       const rows =
         filter === undefined || (filter.ownerDshSessionId === undefined && filter.promptAnchorMessageId === undefined)
-          ? ((this.stmtActivityList?.all(sessionId, Math.min(limit, 200)) ?? []) as unknown as ActivityRow[])
-          : this.activitySnapshotRows(db, sessionId, Math.min(limit, 200), filter)
-      return Promise.resolve(rows.map(rowToActivity).filter((row): row is AcpActivityRecord => row !== undefined))
+          ? ((this.stmtActivityList?.all(sessionId, sessionId, clamped) ?? []) as unknown as ActivityRow[])
+          : this.activitySnapshotRows(db, sessionId, clamped, filter)
+      const resolver = this.createCachedPayloadResolver()
+      return Promise.resolve(
+        rows.map((row) => rowToActivity(row, resolver)).filter((row): row is AcpActivityRecord => row !== undefined),
+      )
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  activitySummarySnapshot(
+    sessionId: SessionId,
+    limit = 100,
+    filter?: AcpActivityFilter,
+  ): Promise<readonly AcpActivitySummaryRecord[]> {
+    assertSafeSessionId(sessionId)
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new TypeError('dsh-acp activity limit must be a positive integer')
+    try {
+      const db = this.openIfExists()
+      if (db === undefined) return Promise.resolve([])
+      const clamped = Math.min(limit, 200)
+      const rows =
+        filter === undefined || (filter.ownerDshSessionId === undefined && filter.promptAnchorMessageId === undefined)
+          ? ((this.stmtActivityList?.all(sessionId, sessionId, clamped) ?? []) as unknown as ActivityRow[])
+          : this.activitySnapshotRows(db, sessionId, clamped, filter)
+      const resolver = this.createCachedPayloadResolver()
+      return Promise.resolve(
+        rows
+          .map((row) => rowToActivitySummary(row, resolver))
+          .filter((row): row is AcpActivitySummaryRecord => row !== undefined),
+      )
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  activityOpeningSnapshot(
+    sessionId: SessionId,
+    throughRevision: number,
+    filter?: AcpActivityFilter,
+  ): Promise<readonly AcpActivitySummaryRecord[]> {
+    assertSafeSessionId(sessionId)
+    if (!Number.isSafeInteger(throughRevision) || throughRevision < 0)
+      throw new TypeError('dsh-acp activity opening head must be a non-negative integer')
+    try {
+      if (throughRevision === 0) return Promise.resolve([])
+      const db = this.openIfExists()
+      if (db === undefined) return Promise.resolve([])
+      const rows =
+        filter === undefined || (filter.ownerDshSessionId === undefined && filter.promptAnchorMessageId === undefined)
+          ? ((this.stmtActivityOpening?.all(sessionId, throughRevision, sessionId) ?? []) as unknown as ActivityRow[])
+          : this.activityOpeningRows(db, sessionId, throughRevision, filter)
+      const resolver = this.createCachedPayloadResolver()
+      return Promise.resolve(
+        rows
+          .map((row) => rowToActivitySummary(row, resolver))
+          .filter((row): row is AcpActivitySummaryRecord => row !== undefined),
+      )
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
     }
@@ -2357,9 +2865,454 @@ class SidecarStore implements AcpSidecar {
             ? ((this.stmtActivityPage?.all(sessionId, afterSeq, Math.min(limit, 200)) ??
                 []) as unknown as ActivityRow[])
             : this.activityPageRows(db, sessionId, afterSeq, Math.min(limit, 200), filter)
-      return Promise.resolve(rows.map(rowToActivity).filter((row): row is AcpActivityRecord => row !== undefined))
+      const resolver = this.createCachedPayloadResolver()
+      return Promise.resolve(
+        rows.map((row) => rowToActivity(row, resolver)).filter((row): row is AcpActivityRecord => row !== undefined),
+      )
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  activitySummaryPage(
+    sessionId: SessionId,
+    afterSeq: number,
+    limit = 100,
+    filter?: AcpActivityFilter,
+    throughRevision?: number,
+  ): Promise<readonly AcpActivitySummaryRecord[]> {
+    assertSafeSessionId(sessionId)
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0)
+      throw new TypeError('dsh-acp activity cursor must be a non-negative integer')
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new TypeError('dsh-acp activity limit must be a positive integer')
+    if (throughRevision !== undefined && (!Number.isSafeInteger(throughRevision) || throughRevision < afterSeq))
+      throw new TypeError('dsh-acp activity snapshot head is invalid')
+    try {
+      const db = this.openIfExists()
+      if (db === undefined) return Promise.resolve([])
+      const rows =
+        throughRevision !== undefined
+          ? this.activityPageRows(db, sessionId, afterSeq, Math.min(limit, 200), filter ?? {}, throughRevision)
+          : filter === undefined ||
+              (filter.ownerDshSessionId === undefined && filter.promptAnchorMessageId === undefined)
+            ? ((this.stmtActivityPage?.all(sessionId, afterSeq, Math.min(limit, 200)) ??
+                []) as unknown as ActivityRow[])
+            : this.activityPageRows(db, sessionId, afterSeq, Math.min(limit, 200), filter)
+      const resolver = this.createCachedPayloadResolver()
+      return Promise.resolve(
+        rows
+          .map((row) => rowToActivitySummary(row, resolver))
+          .filter((row): row is AcpActivitySummaryRecord => row !== undefined),
+      )
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  activityDetailAtRevision(sessionId: SessionId, revisionSeq: number): Promise<AcpActivityRecord | undefined> {
+    assertSafeSessionId(sessionId)
+    if (!Number.isSafeInteger(revisionSeq) || revisionSeq < 1)
+      throw new TypeError('dsh-acp activity revision must be a positive integer')
+    try {
+      const db = this.openIfExists()
+      if (db === undefined) return Promise.resolve(undefined)
+      const row = this.stmtActivityDetailAtRev?.get(sessionId, revisionSeq) as ActivityRow | undefined
+      if (row === undefined) return Promise.resolve(undefined)
+      const resolver = this.createCachedPayloadResolver()
+      return Promise.resolve(rowToActivity(row, resolver))
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  listLegacyProjectedChildLinks(sessionId: SessionId): Promise<readonly AcpLegacyProjectedChildLink[]> {
+    assertSafeSessionId(sessionId)
+    try {
+      const db = this.openIfExists()
+      if (db === undefined) return Promise.resolve([])
+      const rows = (this.stmtActivityLegacyDelegated?.all(sessionId, sessionId) ?? []) as Array<{
+        activity_id?: unknown
+        raw_detail?: unknown
+        raw_payload_hash?: unknown
+      }>
+      const resolver = this.createCachedPayloadResolver()
+      const out: AcpLegacyProjectedChildLink[] = []
+      for (const row of rows) {
+        if (typeof row.activity_id !== 'string') continue
+        const raw =
+          typeof row.raw_detail === 'string'
+            ? row.raw_detail
+            : typeof row.raw_payload_hash === 'string'
+              ? resolver(sessionId, row.raw_payload_hash)
+              : undefined
+        if (typeof raw !== 'string' || raw.length === 0) continue
+        out.push({ activityId: row.activity_id, rawDetail: redactActivityDetail(raw) })
+      }
+      return Promise.resolve(out)
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  private createCachedPayloadResolver(): PayloadResolver {
+    const cache = new Map<string, string | undefined>()
+    return (sessionId, payloadHash) => {
+      const key = `${sessionId}\0${payloadHash}`
+      if (cache.has(key)) return cache.get(key)
+      const resolved = this.resolveActivityPayload(sessionId, payloadHash)
+      cache.set(key, resolved)
+      return resolved
+    }
+  }
+
+  activityStorageStats(): AcpActivityStorageStats {
+    const db = this.openIfExists()
+    if (db === undefined) {
+      return {
+        journalRows: 0,
+        payloadRows: 0,
+        inlineDisplayBytes: 0,
+        inlineRawBytes: 0,
+        payloadBytes: 0,
+        totalBytes: 0,
+        maxPayloadBytes: this.activityMaxPayloadBytes,
+        legacyInlineRows: 0,
+      }
+    }
+    return this.computeActivityStorageStats(db)
+  }
+
+  private computeActivityStorageStats(db: DatabaseSync): AcpActivityStorageStats {
+    const journal = db
+      .prepare(
+        `SELECT
+          COUNT(*) AS journal_rows,
+          COALESCE(SUM(LENGTH(CAST(display_detail AS BLOB))), 0) AS inline_display_bytes,
+          COALESCE(SUM(LENGTH(CAST(raw_detail AS BLOB))), 0) AS inline_raw_bytes,
+          SUM(
+            CASE
+              WHEN display_chars IS NULL
+                OR raw_chars IS NULL
+                OR (display_detail IS NOT NULL AND display_detail != ?)
+                OR (raw_detail IS NOT NULL AND LENGTH(CAST(raw_detail AS BLOB)) > ?)
+              THEN 1 ELSE 0
+            END
+          ) AS legacy_inline_rows
+        FROM activity_journal`,
+      )
+      .get(ACP_ACTIVITY_EXPIRED_DISPLAY_JSON, ACP_ACTIVITY_RAW_OFFLOAD_MIN_BYTES) as
+      | {
+          journal_rows?: number | bigint
+          inline_display_bytes?: number | bigint
+          inline_raw_bytes?: number | bigint
+          legacy_inline_rows?: number | bigint | null
+        }
+      | undefined
+    const payloads = db
+      .prepare('SELECT COUNT(*) AS payload_rows, COALESCE(SUM(LENGTH(payload)), 0) AS payload_bytes FROM activity_payloads')
+      .get() as { payload_rows?: number | bigint; payload_bytes?: number | bigint } | undefined
+    const inlineDisplayBytes = Number(journal?.inline_display_bytes ?? 0)
+    const inlineRawBytes = Number(journal?.inline_raw_bytes ?? 0)
+    const payloadBytes = Number(payloads?.payload_bytes ?? 0)
+    return {
+      journalRows: Number(journal?.journal_rows ?? 0),
+      payloadRows: Number(payloads?.payload_rows ?? 0),
+      inlineDisplayBytes,
+      inlineRawBytes,
+      payloadBytes,
+      totalBytes: inlineDisplayBytes + inlineRawBytes + payloadBytes,
+      maxPayloadBytes: this.activityMaxPayloadBytes,
+      legacyInlineRows: Number(journal?.legacy_inline_rows ?? 0),
+    }
+  }
+
+  enforceActivityStorageBudget(options?: {
+    readonly protectSessionId?: string
+    readonly maxSessions?: number
+  }): AcpActivityBudgetResult {
+    const db = this.openIfExists()
+    if (db === undefined) {
+      return {
+        trimmedSessions: 0,
+        evictedDisplayRows: 0,
+        evictedRawRows: 0,
+        removedPayloads: 0,
+        bytesBefore: 0,
+        bytesAfter: 0,
+      }
+    }
+    const maxBytes = this.activityMaxPayloadBytes
+    const initial = this.computeActivityStorageStats(db)
+    const bytesBefore = initial.totalBytes
+    if (maxBytes <= 0 || bytesBefore <= maxBytes) {
+      return {
+        trimmedSessions: 0,
+        evictedDisplayRows: 0,
+        evictedRawRows: 0,
+        removedPayloads: 0,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+      }
+    }
+    const targetBytes = Math.floor(maxBytes * 0.8)
+    const hardCeilingBytes = Math.floor(maxBytes * 1.5)
+    const protectSessionId = options?.protectSessionId
+    const maxSessions = Math.max(1, options?.maxSessions ?? 1_000)
+    const now = this.now()
+    const recentCutoff = now - this.activityProtectRecentMs
+
+    const sessions = db
+      .prepare(
+        `SELECT dsh_session_id, MAX(time) AS last_time
+        FROM activity_journal
+        GROUP BY dsh_session_id
+        ORDER BY last_time ASC, dsh_session_id ASC`,
+      )
+      .all() as Array<{ dsh_session_id: string; last_time: number }>
+
+    const selectLegacyDisplay = db.prepare(
+      `SELECT revision_seq, display_detail
+      FROM activity_journal
+      WHERE dsh_session_id = ? AND display_detail IS NOT NULL AND display_detail != ? AND detail_paths_json IS NULL`,
+    )
+    const updateDetailPaths = db.prepare(
+      'UPDATE activity_journal SET detail_paths_json = ? WHERE dsh_session_id = ? AND revision_seq = ?',
+    )
+    const evictDisplayStmt = db.prepare(
+      `UPDATE activity_journal
+      SET display_payload_hash = NULL, display_detail = ?, display_chars = ?
+      WHERE dsh_session_id = ?
+        AND (display_payload_hash IS NOT NULL OR (display_detail IS NOT NULL AND display_detail != ?))`,
+    )
+    const evictRawStmt = db.prepare(
+      `UPDATE activity_journal
+      SET raw_payload_hash = NULL, raw_detail = ?, raw_chars = ?
+      WHERE dsh_session_id = ?
+        AND kind != 'delegated'
+        AND (raw_payload_hash IS NOT NULL OR (raw_detail IS NOT NULL AND LENGTH(CAST(raw_detail AS BLOB)) > 256))`,
+    )
+    const gcPayloadsStmt = db.prepare(
+      `DELETE FROM activity_payloads
+      WHERE dsh_session_id = ?
+        AND payload_hash NOT IN (
+          SELECT display_payload_hash FROM activity_journal WHERE dsh_session_id = ? AND display_payload_hash IS NOT NULL
+          UNION
+          SELECT raw_payload_hash FROM activity_journal WHERE dsh_session_id = ? AND raw_payload_hash IS NOT NULL
+        )`,
+    )
+
+    const trimmedSet = new Set<string>()
+    let evictedDisplayRows = 0
+    let evictedRawRows = 0
+    let removedPayloads = 0
+    let currentBytes = bytesBefore
+
+    const runPass = (mode: 'display' | 'raw', allowRecent: boolean): void => {
+      for (const session of sessions) {
+        if (currentBytes <= targetBytes || trimmedSet.size >= maxSessions) break
+        const sid = session.dsh_session_id
+        if (protectSessionId !== undefined && sid === protectSessionId) continue
+        if (!allowRecent && Number(session.last_time) >= recentCutoff) continue
+
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          let changed = 0
+          if (mode === 'display') {
+            // Preserve collapsed UI file paths before expiring legacy inline displays.
+            const legacyRows = selectLegacyDisplay.all(sid, ACP_ACTIVITY_EXPIRED_DISPLAY_JSON) as Array<{
+              revision_seq: number
+              display_detail: string
+            }>
+            for (const row of legacyRows) {
+              const parsed = readActivityDisplay(row.display_detail).display
+              const pathsJson = extractDetailPathsJson(parsed)
+              if (pathsJson !== null) updateDetailPaths.run(pathsJson, sid, row.revision_seq)
+            }
+            const res = evictDisplayStmt.run(
+              ACP_ACTIVITY_EXPIRED_DISPLAY_JSON,
+              ACP_ACTIVITY_EXPIRED_DISPLAY_JSON.length,
+              sid,
+              ACP_ACTIVITY_EXPIRED_DISPLAY_JSON,
+            )
+            changed = Number(res.changes ?? 0)
+            evictedDisplayRows += changed
+          } else {
+            const res = evictRawStmt.run(ACP_ACTIVITY_EXPIRED_RAW_TEXT, ACP_ACTIVITY_EXPIRED_RAW_TEXT.length, sid)
+            changed = Number(res.changes ?? 0)
+            evictedRawRows += changed
+          }
+          const gc = gcPayloadsStmt.run(sid, sid, sid)
+          const gcRemoved = Number(gc.changes ?? 0)
+          removedPayloads += gcRemoved
+          db.exec('COMMIT')
+          if (changed > 0 || gcRemoved > 0) {
+            trimmedSet.add(sid)
+            currentBytes = this.computeActivityStorageStats(db).totalBytes
+          }
+        } catch (error) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            /* preserve original */
+          }
+          throw error
+        }
+      }
+    }
+
+    // Pass 1: expire display payloads on old sessions first (keeps raw diagnostics & contiguous revisions).
+    runPass('display', false)
+    // Pass 2: if still above target, expire large non-delegated raw payloads on old sessions.
+    if (currentBytes > targetBytes) runPass('raw', false)
+    // Pass 3: only if hard ceiling (1.5x) is exceeded, trim recent non-protected sessions too.
+    if (currentBytes > hardCeilingBytes) {
+      runPass('display', true)
+      if (currentBytes > hardCeilingBytes) runPass('raw', true)
+    }
+
+    return {
+      trimmedSessions: trimmedSet.size,
+      evictedDisplayRows,
+      evictedRawRows,
+      removedPayloads,
+      bytesBefore,
+      bytesAfter: currentBytes,
+    }
+  }
+
+  migrateActivityPayloads(options?: {
+    readonly batchSize?: number
+    readonly maxBatches?: number
+  }): AcpActivityMigrationResult {
+    const db = this.openIfExists()
+    if (db === undefined) {
+      return { batches: 0, migratedRows: 0, remainingLegacyRows: 0, bytesBefore: 0, bytesAfter: 0 }
+    }
+    const batchSize = Math.max(1, Math.min(5_000, Math.floor(options?.batchSize ?? 500)))
+    const maxBatches = Math.max(1, Math.floor(options?.maxBatches ?? Number.MAX_SAFE_INTEGER))
+    const bytesBefore = this.computeActivityStorageStats(db).totalBytes
+    const selectBatch = db.prepare(
+      `SELECT dsh_session_id, revision_seq, display_detail, raw_detail, display_payload_hash, raw_payload_hash, display_chars, raw_chars, detail_paths_json
+      FROM activity_journal
+      WHERE display_chars IS NULL
+        OR raw_chars IS NULL
+        OR (display_detail IS NOT NULL AND display_detail != ?)
+        OR (raw_detail IS NOT NULL AND LENGTH(CAST(raw_detail AS BLOB)) > ?)
+      ORDER BY dsh_session_id ASC, revision_seq ASC
+      LIMIT ?`,
+    )
+    const updateRow = db.prepare(
+      `UPDATE activity_journal
+      SET display_detail = ?, display_payload_hash = ?, display_chars = ?,
+          raw_detail = ?, raw_payload_hash = ?, raw_chars = ?, detail_paths_json = ?
+      WHERE dsh_session_id = ? AND revision_seq = ?`,
+    )
+    let batches = 0
+    let migratedRows = 0
+    while (batches < maxBatches) {
+      const rows = selectBatch.all(
+        ACP_ACTIVITY_EXPIRED_DISPLAY_JSON,
+        ACP_ACTIVITY_RAW_OFFLOAD_MIN_BYTES,
+        batchSize,
+      ) as Array<{
+        dsh_session_id: string
+        revision_seq: number
+        display_detail: string | null
+        raw_detail: string | null
+        display_payload_hash: string | null
+        raw_payload_hash: string | null
+        display_chars: number | null
+        raw_chars: number | null
+        detail_paths_json: string | null
+      }>
+      if (rows.length === 0) break
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const row of rows) {
+          let nextDisplayDetail: string | null = row.display_detail
+          let nextDisplayHash: string | null = row.display_payload_hash
+          let nextDisplayChars: number = row.display_chars ?? 0
+          let nextDetailPathsJson: string | null = row.detail_paths_json
+
+          if (row.display_detail !== null) {
+            if (row.display_detail === ACP_ACTIVITY_EXPIRED_DISPLAY_JSON) {
+              nextDisplayDetail = ACP_ACTIVITY_EXPIRED_DISPLAY_JSON
+              nextDisplayHash = null
+              nextDisplayChars = ACP_ACTIVITY_EXPIRED_DISPLAY_JSON.length
+            } else {
+              const parsed = readActivityDisplay(row.display_detail).display
+              const canonicalDisplayJson = JSON.stringify(parsed ?? { unavailable: 'invalid' })
+              nextDisplayHash = this.storeActivityPayload(row.dsh_session_id, canonicalDisplayJson)
+              nextDisplayDetail = null
+              nextDisplayChars = canonicalDisplayJson.length
+              nextDetailPathsJson = extractDetailPathsJson(parsed)
+            }
+          } else if (row.display_payload_hash !== null) {
+            if (row.display_chars === null) {
+              const resolved = this.resolveActivityPayload(row.dsh_session_id, row.display_payload_hash)
+              const parsed = readActivityDisplay(resolved).display
+              nextDisplayChars = resolved === undefined ? 25 : resolved.length
+              if (nextDetailPathsJson === null) nextDetailPathsJson = extractDetailPathsJson(parsed)
+            }
+          } else {
+            nextDisplayChars = 0
+          }
+
+          let nextRawDetail: string | null = row.raw_detail
+          let nextRawHash: string | null = row.raw_payload_hash
+          let nextRawChars: number = row.raw_chars ?? 0
+
+          if (row.raw_detail !== null) {
+            const safeRaw = redactActivityDetail(row.raw_detail)
+            nextRawChars = safeRaw.length
+            if (Buffer.byteLength(safeRaw, 'utf8') > ACP_ACTIVITY_RAW_OFFLOAD_MIN_BYTES) {
+              nextRawHash = this.storeActivityPayload(row.dsh_session_id, safeRaw)
+              nextRawDetail = null
+            } else {
+              nextRawDetail = safeRaw
+              nextRawHash = null
+            }
+          } else if (row.raw_payload_hash !== null) {
+            if (row.raw_chars === null) {
+              const resolved = this.resolveActivityPayload(row.dsh_session_id, row.raw_payload_hash)
+              nextRawChars = resolved === undefined ? '[activity detail unavailable]'.length : resolved.length
+            }
+          } else {
+            nextRawChars = 0
+          }
+
+          updateRow.run(
+            nextDisplayDetail,
+            nextDisplayHash,
+            nextDisplayChars,
+            nextRawDetail,
+            nextRawHash,
+            nextRawChars,
+            nextDetailPathsJson,
+            row.dsh_session_id,
+            row.revision_seq,
+          )
+          migratedRows += 1
+        }
+        db.exec('COMMIT')
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* preserve original */
+        }
+        throw error
+      }
+      batches += 1
+    }
+    const after = this.computeActivityStorageStats(db)
+    return {
+      batches,
+      migratedRows,
+      remainingLegacyRows: after.legacyInlineRows,
+      bytesBefore,
+      bytesAfter: after.totalBytes,
     }
   }
 
@@ -2420,15 +3373,21 @@ class SidecarStore implements AcpSidecar {
     if (db === undefined) return []
     const rows = db
       .prepare(
-        `SELECT * FROM (
-        SELECT activity_journal.*, ROW_NUMBER() OVER (
-          PARTITION BY dsh_session_id, activity_id ORDER BY revision_seq DESC
-        ) AS latest_row
-        FROM activity_journal WHERE prompt_anchor_message_id = ?
-      ) WHERE latest_row = 1 ORDER BY dsh_session_id ASC, activity_seq ASC`,
+        `WITH latest AS (
+          SELECT dsh_session_id, MAX(revision_seq) AS max_rev
+          FROM activity_journal
+          WHERE prompt_anchor_message_id = ?
+          GROUP BY dsh_session_id, activity_id
+        )
+        SELECT a.*
+        FROM latest
+        CROSS JOIN activity_journal a
+          ON a.dsh_session_id = latest.dsh_session_id AND a.revision_seq = latest.max_rev
+        ORDER BY a.dsh_session_id ASC, a.activity_seq ASC`,
       )
       .all('external-subagent-record') as unknown as ActivityRow[]
-    return rows.map(rowToActivity).filter((row): row is AcpActivityRecord => row !== undefined)
+    const resolver = this.createCachedPayloadResolver()
+    return rows.map((row) => rowToActivity(row, resolver)).filter((row): row is AcpActivityRecord => row !== undefined)
   }
 
   subscribeActivity(sessionId: SessionId, filter: AcpActivityFilter, subscriber: AcpActivitySubscriber): () => void {
@@ -2473,9 +3432,44 @@ class SidecarStore implements AcpSidecar {
     const { where, params } = activityFilterSql(sessionId, filter)
     return db
       .prepare(
-        `SELECT * FROM (SELECT activity_journal.*, ROW_NUMBER() OVER (PARTITION BY activity_id ORDER BY revision_seq DESC) AS latest_row FROM activity_journal WHERE ${where}) WHERE latest_row = 1 ORDER BY activity_seq ASC LIMIT ?`,
+        `WITH latest AS (
+          SELECT MAX(revision_seq) AS max_rev
+          FROM activity_journal
+          WHERE ${where}
+          GROUP BY activity_id
+        )
+        SELECT a.*
+        FROM latest
+        CROSS JOIN activity_journal a
+          ON a.dsh_session_id = ? AND a.revision_seq = latest.max_rev
+        ORDER BY a.activity_seq ASC
+        LIMIT ?`,
       )
-      .all(...params, limit) as unknown as ActivityRow[]
+      .all(...params, sessionId, limit) as unknown as ActivityRow[]
+  }
+
+  private activityOpeningRows(
+    db: DatabaseSync,
+    sessionId: SessionId,
+    throughRevision: number,
+    filter: AcpActivityFilter,
+  ): ActivityRow[] {
+    const { where, params } = activityFilterSql(sessionId, filter)
+    return db
+      .prepare(
+        `WITH latest AS (
+          SELECT MAX(revision_seq) AS max_rev
+          FROM activity_journal
+          WHERE ${where} AND revision_seq <= ?
+          GROUP BY activity_id
+        )
+        SELECT a.*
+        FROM latest
+        CROSS JOIN activity_journal a
+          ON a.dsh_session_id = ? AND a.revision_seq = latest.max_rev
+        ORDER BY a.activity_seq ASC`,
+      )
+      .all(...params, throughRevision, sessionId) as unknown as ActivityRow[]
   }
 
   private activityPageRows(
@@ -2632,6 +3626,46 @@ class SidecarStore implements AcpSidecar {
       dshSessionId: record.dshSessionId,
       acpSessionId: record.acpSessionId,
       lastSyncedStepIndex: record.lastSyncedStepIndex,
+      updatedAt: now,
+    }
+  }
+
+  getAntigravityParentAdoption(dshSessionId: string): AcpAntigravityParentAdoptionState | undefined {
+    if (typeof dshSessionId !== 'string' || dshSessionId.length === 0) return undefined
+    const db = this.openIfExists()
+    if (db === undefined) return undefined
+    const row = this.stmtAgyParentAdoptionGet?.get(dshSessionId) as Record<string, unknown> | undefined
+    if (!row) return undefined
+    return {
+      dshSessionId: String(row.dsh_session_id),
+      acpSessionId: String(row.acp_session_id),
+      fileInode: Number(row.file_inode),
+      fileSize: Number(row.file_size),
+      fileMtimeMs: Number(row.file_mtime_ms),
+      updatedAt: Number(row.updated_at),
+    }
+  }
+
+  upsertAntigravityParentAdoption(
+    record: Omit<AcpAntigravityParentAdoptionState, 'updatedAt'> & { readonly updatedAt?: number },
+  ): AcpAntigravityParentAdoptionState {
+    assertSafeSessionId(record.dshSessionId)
+    this.ensureDb()
+    const now = record.updatedAt ?? this.now()
+    this.stmtAgyParentAdoptionUpsert?.run(
+      record.dshSessionId,
+      record.acpSessionId,
+      Math.trunc(record.fileInode),
+      Math.trunc(record.fileSize),
+      Math.trunc(record.fileMtimeMs),
+      now,
+    )
+    return {
+      dshSessionId: record.dshSessionId,
+      acpSessionId: record.acpSessionId,
+      fileInode: Math.trunc(record.fileInode),
+      fileSize: Math.trunc(record.fileSize),
+      fileMtimeMs: Math.trunc(record.fileMtimeMs),
       updatedAt: now,
     }
   }
@@ -3024,8 +4058,9 @@ class SidecarStore implements AcpSidecar {
       (turn.size !== null && (!Number.isSafeInteger(turn.size) || turn.size <= 0))
     )
       throw new TypeError('Invalid ACP managed model turn')
-    this.ensureDb()
-      .prepare(
+    this.transaction(() => {
+      const db = this.ensureDb()
+      db.prepare(
         `
       INSERT INTO managed_model_turns (dsh_session_id, binding_key, model, ordinal, used, size, cost_amount, cost_currency)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -3034,8 +4069,7 @@ class SidecarStore implements AcpSidecar {
         cost_amount = excluded.cost_amount, cost_currency = excluded.cost_currency
       WHERE excluded.ordinal > managed_model_turns.ordinal
     `,
-      )
-      .run(
+      ).run(
         sessionId,
         bindingKey,
         turn.model,
@@ -3045,6 +4079,13 @@ class SidecarStore implements AcpSidecar {
         turn.costAmount ?? null,
         turn.costCurrency ?? null,
       )
+      // Once this turn is definitively confirmed as completed, clear any provisional
+      // ambiguous guard written atomically with the binding head at or below this ordinal.
+      db.prepare(
+        `UPDATE managed_model_turns SET ambiguous_ordinal = NULL
+         WHERE dsh_session_id = ? AND binding_key = ? AND ambiguous_ordinal IS NOT NULL AND ambiguous_ordinal <= ?`,
+      ).run(sessionId, bindingKey, turn.ordinal)
+    })
   }
 
   async readManagedModelTurns(sessionId: SessionId, bindingKey: string): Promise<AcpManagedModelTurn[]> {
@@ -3053,7 +4094,9 @@ class SidecarStore implements AcpSidecar {
       ?.prepare(
         `SELECT model, ordinal, used, size, cost_amount AS costAmount, cost_currency AS costCurrency,
           CASE WHEN failure_ordinal > COALESCE(through_ordinal, 0) THEN failure_ordinal END AS failureOrdinal,
-          cancelled_ordinal AS cancelledOrdinal
+          failure_ordinal AS rawFailureOrdinal,
+          cancelled_ordinal AS cancelledOrdinal,
+          ambiguous_ordinal AS ambiguousOrdinal
         FROM managed_model_turns LEFT JOIN managed_model_failure_acknowledgements USING (dsh_session_id, binding_key)
         WHERE dsh_session_id = ? AND binding_key = ? ORDER BY ordinal DESC`,
       )
@@ -3065,7 +4108,7 @@ class SidecarStore implements AcpSidecar {
     bindingKey: string,
     model: string,
     ordinal: number,
-    outcome: 'failed' | 'cancelled',
+    outcome: 'failed' | 'cancelled' | 'ambiguous',
   ): Promise<void> {
     assertSafeSessionId(sessionId)
     if (
@@ -3077,17 +4120,31 @@ class SidecarStore implements AcpSidecar {
       bindingKey.length > ACP_MEMBER_BINDING_KEY_MAX
     )
       throw new TypeError('Invalid ACP interrupted model turn')
-    const column = outcome === 'cancelled' ? 'cancelled_ordinal' : 'failure_ordinal'
-    this.ensureDb()
-      .prepare(
+    const column =
+      outcome === 'cancelled'
+        ? 'cancelled_ordinal'
+        : outcome === 'ambiguous'
+          ? 'ambiguous_ordinal'
+          : 'failure_ordinal'
+    this.transaction(() => {
+      const db = this.ensureDb()
+      db.prepare(
         `
       INSERT INTO managed_model_turns (dsh_session_id, binding_key, model, ordinal, ${column})
       VALUES (?, ?, ?, 0, ?)
       ON CONFLICT (dsh_session_id, binding_key, model) DO UPDATE SET ${column} = excluded.${column}
       WHERE excluded.${column} > COALESCE(managed_model_turns.${column}, 0)
     `,
-      )
-      .run(sessionId, bindingKey, model, ordinal)
+      ).run(sessionId, bindingKey, model, ordinal)
+      if (outcome === 'cancelled') {
+        // A definitively confirmed cancellation supersedes the provisional ambiguous guard
+        // written atomically with the binding head at or below this ordinal.
+        db.prepare(
+          `UPDATE managed_model_turns SET ambiguous_ordinal = NULL
+           WHERE dsh_session_id = ? AND binding_key = ? AND ambiguous_ordinal IS NOT NULL AND ambiguous_ordinal <= ?`,
+        ).run(sessionId, bindingKey, ordinal)
+      }
+    })
   }
 
   async clearManagedModelFailures(sessionId: SessionId, bindingKey: string, throughOrdinal: number): Promise<void> {
@@ -3455,6 +4512,79 @@ function redactActivityDetail(value: string): string {
   }
 }
 
+type PayloadResolver = (sessionId: string, payloadHash: string) => string | undefined
+
+function resolveConfiguredMaxPayloadBytes(explicit: number | undefined): number {
+  if (explicit !== undefined) return Number.isFinite(explicit) && explicit >= 0 ? Math.floor(explicit) : 0
+  const envVal = process.env.DSH_ACP_ACTIVITY_MAX_BYTES
+  if (envVal !== undefined && envVal.trim().length > 0) {
+    const parsed = Number(envVal.trim())
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed)
+  }
+  return ACP_ACTIVITY_DEFAULT_MAX_PAYLOAD_BYTES
+}
+
+function encodeActivityPayload(text: string): {
+  readonly hash: string
+  readonly codec: 'deflate' | 'raw'
+  readonly originalChars: number
+  readonly payload: Uint8Array
+} {
+  const buf = Buffer.from(text, 'utf8')
+  const hash = createHash('sha256').update(buf).digest('hex')
+  if (buf.byteLength >= ACP_ACTIVITY_PAYLOAD_COMPRESS_MIN_BYTES) {
+    const deflated = deflateRawSync(buf, { level: 1 })
+    if (deflated.byteLength < buf.byteLength) {
+      return { hash, codec: 'deflate', originalChars: text.length, payload: deflated }
+    }
+  }
+  return { hash, codec: 'raw', originalChars: text.length, payload: buf }
+}
+
+function decodeActivityPayload(codec: unknown, payload: unknown): string | undefined {
+  if (!(payload instanceof Uint8Array)) return undefined
+  try {
+    if (codec === 'raw') {
+      return Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8')
+    }
+    if (codec === 'deflate') {
+      return inflateRawSync(payload, { maxOutputLength: ACP_ACTIVITY_INFLATE_MAX_BYTES }).toString('utf8')
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function createPayloadResolver(db: DatabaseSync): PayloadResolver {
+  const stmt = db.prepare('SELECT codec, payload FROM activity_payloads WHERE dsh_session_id = ? AND payload_hash = ?')
+  const cache = new Map<string, string | undefined>()
+  return (sessionId, payloadHash) => {
+    const key = `${sessionId}\0${payloadHash}`
+    if (cache.has(key)) return cache.get(key)
+    const row = stmt.get(sessionId, payloadHash) as { codec?: unknown; payload?: unknown } | undefined
+    const resolved = row === undefined ? undefined : decodeActivityPayload(row.codec, row.payload)
+    cache.set(key, resolved)
+    return resolved
+  }
+}
+
+function extractDetailPathsJson(display: AcpActivityPresentation | undefined): string | null {
+  if (display?.diffs === undefined) return null
+  return JSON.stringify([...new Set(display.diffs.map((diff) => diff.path))])
+}
+
+function parseDetailPathsJson(value: unknown): readonly string[] | undefined {
+  if (typeof value !== 'string') return undefined
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) return undefined
+    return parsed as readonly string[]
+  } catch {
+    return undefined
+  }
+}
+
 /** Ignore unavailable/corrupt presentation data without interpreting truncated audit text as complete files. */
 function readActivityDisplay(value: unknown): { display?: AcpActivityPresentation } {
   if (typeof value !== 'string') return {}
@@ -3465,7 +4595,7 @@ function readActivityDisplay(value: unknown): { display?: AcpActivityPresentatio
   }
 }
 
-function rowToActivity(row: ActivityRow): AcpActivityRecord | undefined {
+function readActivityMetadata(row: ActivityRow): Omit<AcpActivityRecord, 'display' | 'rawDetail'> | undefined {
   if (
     typeof row.dsh_session_id !== 'string' ||
     typeof row.activity_id !== 'string' ||
@@ -3489,7 +4619,6 @@ function rowToActivity(row: ActivityRow): AcpActivityRecord | undefined {
   if (row.raw_detail_ref !== null && row.raw_detail_ref !== undefined && typeof row.raw_detail_ref !== 'string')
     return undefined
   return {
-    ...readActivityDisplay(row.display_detail),
     dshSessionId: row.dsh_session_id,
     ownerDshSessionId: row.owner_dsh_session_id,
     promptAnchorMessageId: row.prompt_anchor_message_id,
@@ -3503,10 +4632,139 @@ function rowToActivity(row: ActivityRow): AcpActivityRecord | undefined {
     kind: row.kind,
     status: row.status,
     presentation: row.presentation,
-    ...(row.raw_detail === undefined || row.raw_detail === null
-      ? {}
-      : { rawDetail: redactActivityDetail(row.raw_detail) }),
     ...(row.raw_detail_ref === undefined || row.raw_detail_ref === null ? {} : { rawDetailRef: row.raw_detail_ref }),
+  }
+}
+
+function resolveDisplayField(
+  row: ActivityRow,
+  sessionId: string,
+  resolvePayload?: PayloadResolver,
+): { display?: AcpActivityPresentation } {
+  if (typeof row.display_detail === 'string') return readActivityDisplay(row.display_detail)
+  if (typeof row.display_payload_hash === 'string') {
+    if (resolvePayload === undefined) return {}
+    const resolved = resolvePayload(sessionId, row.display_payload_hash)
+    if (resolved === undefined) return { display: { unavailable: 'invalid' } }
+    return readActivityDisplay(resolved)
+  }
+  return {}
+}
+
+function resolveRawField(
+  row: ActivityRow,
+  sessionId: string,
+  resolvePayload?: PayloadResolver,
+): { rawDetail?: string } {
+  if (typeof row.raw_detail === 'string') return { rawDetail: redactActivityDetail(row.raw_detail) }
+  if (typeof row.raw_payload_hash === 'string') {
+    if (resolvePayload === undefined) return {}
+    const resolved = resolvePayload(sessionId, row.raw_payload_hash)
+    if (resolved === undefined) return { rawDetail: '[activity detail unavailable]' }
+    return { rawDetail: redactActivityDetail(resolved) }
+  }
+  return {}
+}
+
+function rowToActivity(row: ActivityRow, resolvePayload?: PayloadResolver): AcpActivityRecord | undefined {
+  const base = readActivityMetadata(row)
+  if (base === undefined) return undefined
+  return {
+    ...resolveDisplayField(row, base.dshSessionId, resolvePayload),
+    ...base,
+    ...resolveRawField(row, base.dshSessionId, resolvePayload),
+  }
+}
+
+function summarizeActivityRecord(row: AcpActivityRecord): AcpActivitySummaryRecord {
+  const displaySize = JSON.stringify(row.display ?? {}).length
+  const rawSize = row.rawDetail?.length ?? 0
+  if (displaySize + rawSize <= ACP_ACTIVITY_SUMMARY_INLINE_LIMIT) return row
+  const { display: _display, rawDetail: _rawDetail, ...summary } = row
+  return {
+    ...summary,
+    ...(rawSize <= ACP_ACTIVITY_SUMMARY_INLINE_LIMIT && row.rawDetail !== undefined ? { rawDetail: row.rawDetail } : {}),
+    detailDeferred: true,
+    ...(row.display?.diffs === undefined
+      ? {}
+      : { detailPaths: [...new Set(row.display.diffs.map((diff) => diff.path))] }),
+  }
+}
+
+/**
+ * Storage-boundary summary projection matching remote `activitySummary()` bit-for-bit.
+ * Deferred rows avoid hydrating large compressed display/raw blobs from `activity_payloads`.
+ */
+function rowToActivitySummary(row: ActivityRow, resolvePayload: PayloadResolver): AcpActivitySummaryRecord | undefined {
+  const base = readActivityMetadata(row)
+  if (base === undefined) return undefined
+  const hasInlineDisplay = typeof row.display_detail === 'string'
+  const hasOffloadedDisplay = typeof row.display_payload_hash === 'string'
+  const hasDisplay = hasInlineDisplay || hasOffloadedDisplay
+  const hasInlineRaw = typeof row.raw_detail === 'string'
+  const hasOffloadedRaw = typeof row.raw_payload_hash === 'string'
+
+  // Legacy inline display rows without precomputed char length fall back to exact full decode.
+  const canUsePrecomputedDisplay =
+    !hasDisplay ||
+    (typeof row.display_chars === 'number' &&
+      Number.isSafeInteger(row.display_chars) &&
+      row.display_chars >= 0 &&
+      (!hasInlineDisplay || row.display_detail === ACP_ACTIVITY_EXPIRED_DISPLAY_JSON))
+
+  if (!canUsePrecomputedDisplay) {
+    const full = rowToActivity(row, resolvePayload)
+    return full === undefined ? undefined : summarizeActivityRecord(full)
+  }
+
+  const displaySize = !hasDisplay ? 2 : (row.display_chars as number)
+  const inlineRawText = hasInlineRaw ? redactActivityDetail(row.raw_detail as string) : undefined
+  let offloadedRawText: string | undefined
+  let rawSize = 0
+  if (inlineRawText !== undefined) {
+    rawSize = inlineRawText.length
+  } else if (hasOffloadedRaw) {
+    if (typeof row.raw_chars === 'number' && Number.isSafeInteger(row.raw_chars) && row.raw_chars >= 0) {
+      rawSize = row.raw_chars
+    } else {
+      offloadedRawText = resolveRawField(row, base.dshSessionId, resolvePayload).rawDetail
+      rawSize = offloadedRawText?.length ?? 0
+    }
+  }
+
+  if (displaySize + rawSize <= ACP_ACTIVITY_SUMMARY_INLINE_LIMIT) {
+    const rawDetail =
+      inlineRawText !== undefined
+        ? inlineRawText
+        : offloadedRawText !== undefined
+          ? offloadedRawText
+          : hasOffloadedRaw
+            ? resolveRawField(row, base.dshSessionId, resolvePayload).rawDetail
+            : undefined
+    return {
+      ...resolveDisplayField(row, base.dshSessionId, resolvePayload),
+      ...base,
+      ...(rawDetail === undefined ? {} : { rawDetail }),
+    }
+  }
+
+  // Deferred: never hydrate display payload; only hydrate raw payload if within inline limit.
+  const rawDetail =
+    rawSize <= ACP_ACTIVITY_SUMMARY_INLINE_LIMIT
+      ? inlineRawText !== undefined
+        ? inlineRawText
+        : offloadedRawText !== undefined
+          ? offloadedRawText
+          : hasOffloadedRaw
+            ? resolveRawField(row, base.dshSessionId, resolvePayload).rawDetail
+            : undefined
+      : undefined
+  const detailPaths = hasDisplay ? parseDetailPathsJson(row.detail_paths_json) : undefined
+  return {
+    ...base,
+    ...(rawDetail === undefined ? {} : { rawDetail }),
+    detailDeferred: true,
+    ...(detailPaths === undefined ? {} : { detailPaths }),
   }
 }
 

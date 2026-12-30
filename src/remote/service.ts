@@ -473,6 +473,16 @@ export interface AcpRemoteServiceDeps {
       limit: number,
       filter?: AcpActivityFilterView,
     ) => Promise<readonly AcpActivityView[]>
+    readonly summarySnapshot?: (
+      sessionId: string,
+      limit: number,
+      filter?: AcpActivityFilterView,
+    ) => Promise<readonly AcpActivityView[]>
+    readonly openingSnapshot?: (
+      sessionId: string,
+      throughRevision: number,
+      filter?: AcpActivityFilterView,
+    ) => Promise<readonly AcpActivityView[]>
     readonly page: (
       sessionId: string,
       afterRevision: number,
@@ -480,6 +490,14 @@ export interface AcpRemoteServiceDeps {
       filter?: AcpActivityFilterView,
       throughRevision?: number,
     ) => Promise<readonly AcpActivityView[]>
+    readonly summaryPage?: (
+      sessionId: string,
+      afterRevision: number,
+      limit: number,
+      filter?: AcpActivityFilterView,
+      throughRevision?: number,
+    ) => Promise<readonly AcpActivityView[]>
+    readonly detailAtRevision?: (sessionId: string, revisionSeq: number) => Promise<AcpActivityView | undefined>
     readonly head: (sessionId: string, filter?: AcpActivityFilterView) => Promise<number>
     /** Delivers each committed revision at most once and in ascending revision order. */
     readonly subscribe?: (
@@ -954,9 +972,12 @@ export class AcpRemoteService extends TypertRemoteService {
     if (source === null) throw acpRemoteFailure('config', 'ACP activity history is unavailable on this host')
     const limit = request?.limit ?? 100
     validateActivityReadRequest(limit, request?.filter)
-    const activities = await source.snapshot(sessionId, limit, request?.filter)
+    const activities =
+      source.summarySnapshot !== undefined
+        ? await source.summarySnapshot(sessionId, limit, request?.filter)
+        : (await source.snapshot(sessionId, limit, request?.filter)).map(activitySummary)
     const head = await source.head(sessionId, request?.filter)
-    return { sessionId, activities: activities.map(activitySummary), head }
+    return { sessionId, activities, head }
   }
 
   /** Exact immutable revision; use the same ownership gate as journal reads. */
@@ -977,7 +998,10 @@ export class AcpRemoteService extends TypertRemoteService {
       !request.ownerDshSessionId
     )
       throw badRequest('ACP activity detail identity is invalid')
-    const [row] = await source.page(sessionId, request.revisionSeq - 1, 1)
+    const row =
+      source.detailAtRevision !== undefined
+        ? await source.detailAtRevision(sessionId, request.revisionSeq)
+        : (await source.page(sessionId, request.revisionSeq - 1, 1))[0]
     signal?.throwIfAborted()
     if (
       row === undefined ||
@@ -1022,7 +1046,10 @@ export class AcpRemoteService extends TypertRemoteService {
     // activity paging retains its live-page behavior when this is omitted.
     const snapshotHead =
       requestedHead ?? (request?.captureSnapshot === true ? await source.head(sessionId, request?.filter) : undefined)
-    const activities = await source.page(sessionId, afterRevision, limit, request?.filter, snapshotHead)
+    const activities =
+      source.summaryPage !== undefined
+        ? await source.summaryPage(sessionId, afterRevision, limit, request?.filter, snapshotHead)
+        : (await source.page(sessionId, afterRevision, limit, request?.filter, snapshotHead)).map(activitySummary)
     signal?.throwIfAborted()
     const lastRevision = activities.at(-1)?.revisionSeq ?? afterRevision
     const head = snapshotHead ?? (await source.head(sessionId, request?.filter))
@@ -1030,7 +1057,7 @@ export class AcpRemoteService extends TypertRemoteService {
       snapshotHead === undefined ? activities.length === limit && lastRevision < head : lastRevision < snapshotHead
     return {
       sessionId,
-      activities: activities.map(activitySummary),
+      activities,
       head,
       nextCursor: hasMore ? lastRevision : null,
       hasMore,
@@ -1104,24 +1131,32 @@ export class AcpRemoteService extends TypertRemoteService {
       openingHead = await source.head(sessionId, undefined)
       if (signal.aborted) return
       lastDeliveredRevision = openingHead
-      const current = new Map<string, AcpActivityView>()
-      let cursor = 0
-      while (cursor < openingHead) {
-        const before = cursor
-        const page = await source.page(sessionId, cursor, limit, undefined)
+      let activities: AcpActivityView[]
+      if (openingHead === 0) {
+        activities = []
+      } else if (source.openingSnapshot !== undefined) {
+        activities = [...(await source.openingSnapshot(sessionId, openingHead, undefined))]
         if (signal.aborted) return
-        if (page.length === 0) break
-        for (const activity of page) {
-          if (activity.revisionSeq > openingHead) break
-          current.set(activity.activityId, activitySummary(activity))
-          cursor = Math.max(cursor, activity.revisionSeq)
+      } else {
+        const current = new Map<string, AcpActivityView>()
+        let cursor = 0
+        while (cursor < openingHead) {
+          const before = cursor
+          const page = await source.page(sessionId, cursor, limit, undefined)
+          if (signal.aborted) return
+          if (page.length === 0) break
+          for (const activity of page) {
+            if (activity.revisionSeq > openingHead) break
+            current.set(activity.activityId, activitySummary(activity))
+            cursor = Math.max(cursor, activity.revisionSeq)
+          }
+          // A racing writer may make a backend page contain only revisions above
+          // the fixed opening head. No row was consumed in that case; stop the
+          // opening fold and let the already-subscribed queue deliver them.
+          if (cursor === before) break
         }
-        // A racing writer may make a backend page contain only revisions above
-        // the fixed opening head. No row was consumed in that case; stop the
-        // opening fold and let the already-subscribed queue deliver them.
-        if (cursor === before) break
+        activities = [...current.values()].sort((left, right) => left.activitySeq - right.activitySeq)
       }
-      const activities = [...current.values()].sort((left, right) => left.activitySeq - right.activitySeq)
       yield { type: 'opened', cursor: openingHead, activities, head: openingHead }
       while (!signal.aborted) {
         while (queue.length > 0) {

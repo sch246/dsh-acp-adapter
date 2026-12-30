@@ -87,6 +87,50 @@ it('authorizes before reading and rejects wrong owner, activity, missing or inva
   }
 })
 
+it('uses storage-boundary summarySnapshot, summaryPage, openingSnapshot, and detailAtRevision when available', async () => {
+  const { display: _omitted, ...summaryBase } = large
+  const deferredSummary: AcpActivityView = { ...summaryBase, detailDeferred: true, detailPaths: ['/file'] }
+  const snapshot = vi.fn(async () => [large])
+  const page = vi.fn(async () => [large])
+  const summarySnapshot = vi.fn(async () => [deferredSummary])
+  const summaryPage = vi.fn(async () => [deferredSummary])
+  const openingSnapshot = vi.fn(async () => [deferredSummary])
+  const detailAtRevision = vi.fn(async () => large)
+  const remote = new AcpRemoteService(new Context(), {
+    registry: { agents: () => new Map(), probeCacheFor: () => undefined },
+    activityAccess: (id) => id === 'session',
+    activityTimeline: {
+      snapshot,
+      summarySnapshot,
+      openingSnapshot,
+      page,
+      summaryPage,
+      detailAtRevision,
+      head: async () => 1,
+      subscribe: () => () => undefined,
+    },
+  })
+
+  expect((await remote.activitySnapshot('session')).activities).toEqual([deferredSummary])
+  expect((await remote.activityPage('session', { afterRevision: 0, limit: 10 })).activities).toEqual([deferredSummary])
+  const abort = new AbortController()
+  const iter = remote.activityFollow('session', undefined, abort.signal)[Symbol.asyncIterator]()
+  const opened = await iter.next()
+  expect(opened.value).toEqual({ type: 'opened', cursor: 1, activities: [deferredSummary], head: 1 })
+  abort.abort()
+  await iter.next()
+  expect(
+    await remote.activityDetail('session', { activityId: 'edit', ownerDshSessionId: 'session', revisionSeq: 1 }),
+  ).toEqual(large)
+
+  expect(summarySnapshot).toHaveBeenCalledTimes(1)
+  expect(summaryPage).toHaveBeenCalledTimes(1)
+  expect(openingSnapshot).toHaveBeenCalledTimes(1)
+  expect(detailAtRevision).toHaveBeenCalledTimes(1)
+  expect(snapshot).not.toHaveBeenCalled()
+  expect(page).not.toHaveBeenCalled()
+})
+
 describe('detail request lifecycle', () => {
   it('deduplicates concurrent reads but permits retry after a failure', async () => {
     const read = vi

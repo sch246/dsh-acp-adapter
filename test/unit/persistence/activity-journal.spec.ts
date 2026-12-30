@@ -395,6 +395,248 @@ describe('ACP activity journal', () => {
     )
     expect(received).toEqual([wanted.revisionSeq])
   })
+
+  it('deduplicates and compresses display/raw payloads losslessly while keeping summary and detail parity', async () => {
+    const { root, sidecar } = store()
+    const bigOld = 'before-line-content\n'.repeat(1_200)
+    const bigNew = 'after-line-content\n'.repeat(1_200)
+    const sharedDisplay = { diffs: [{ path: '/work/demo.ts', oldText: bigOld, newText: bigNew }] }
+    const largeRaw = JSON.stringify({ toolKind: 'edit', output: 'raw-chunk-'.repeat(600) })
+
+    const parent = await sidecar.upsertActivity(
+      activity('tool:1', 1_700_000_000_001, {
+        kind: 'tool',
+        status: 'completed',
+        display: sharedDisplay,
+        rawDetail: largeRaw,
+      }),
+    )
+    const child = await sidecar.upsertActivity(
+      activity('part:1:0:diff', 1_700_000_000_002, {
+        kind: 'diff',
+        status: 'completed',
+        display: sharedDisplay,
+        rawDetail: largeRaw,
+      }),
+    )
+    const exactInlineBoundary = await sidecar.upsertActivity(
+      activity('boundary-inline', 1_700_000_000_003, {
+        kind: 'other',
+        status: 'completed',
+        rawDetail: 'x'.repeat(16_382),
+      }),
+    )
+    const exactDeferredBoundary = await sidecar.upsertActivity(
+      activity('boundary-deferred', 1_700_000_000_004, {
+        kind: 'other',
+        status: 'completed',
+        rawDetail: 'y'.repeat(16_383),
+      }),
+    )
+
+    // Identical display and identical raw across tool + diff share only 2 compressed payload rows.
+    const stats = sidecar.activityStorageStats!()
+    expect(stats.journalRows).toBe(4)
+    expect(stats.payloadRows).toBe(4) // 1 shared display + 1 shared raw + 2 unique boundary raws
+    expect(stats.inlineDisplayBytes).toBe(0)
+    expect(stats.payloadBytes).toBeLessThan(20_000)
+
+    const summaries = await sidecar.activitySummarySnapshot!(SessionId('session-1'), 100)
+    expect(summaries.find((r) => r.activityId === parent.activityId)).toMatchObject({
+      detailDeferred: true,
+      detailPaths: ['/work/demo.ts'],
+      rawDetail: largeRaw,
+    })
+    expect(summaries.find((r) => r.activityId === parent.activityId)?.display).toBeUndefined()
+    expect(summaries.find((r) => r.activityId === child.activityId)).toMatchObject({
+      detailDeferred: true,
+      detailPaths: ['/work/demo.ts'],
+    })
+    // Boundary parity: display absent => displaySize = 2; 2 + 16382 <= 16384 inline, 2 + 16383 > 16384 deferred.
+    expect(summaries.find((r) => r.activityId === exactInlineBoundary.activityId)?.detailDeferred).toBeUndefined()
+    expect(summaries.find((r) => r.activityId === exactDeferredBoundary.activityId)).toMatchObject({
+      detailDeferred: true,
+      rawDetail: 'y'.repeat(16_383),
+    })
+
+    // Exact historical revision detail restores full lossless display and raw.
+    const fullRev1 = await sidecar.activityDetailAtRevision!(SessionId('session-1'), parent.revisionSeq)
+    expect(fullRev1?.display).toEqual(sharedDisplay)
+    expect(fullRev1?.rawDetail).toBe(largeRaw)
+
+    // Opening snapshot covers > 200 distinct activities without page truncation.
+    for (let i = 0; i < 210; i += 1) {
+      await sidecar.upsertActivity(
+        activity(`bulk-${String(i)}`, 1_700_000_000_100 + i, { status: 'completed', presentation: `bulk ${String(i)}` }),
+      )
+    }
+    const head = await sidecar.activityHead(SessionId('session-1'))
+    const opened = await sidecar.activityOpeningSnapshot!(SessionId('session-1'), head)
+    expect(opened).toHaveLength(214)
+
+    await sidecar.dispose()
+    // Reopen and verify dual-read after injecting a legacy inline display row + migrating it.
+    const db = new DatabaseSync(path.join(root, ACP_SIDECAR_DB_FILENAME))
+    try {
+      db.prepare(
+        `INSERT INTO activity_journal (
+          dsh_session_id, activity_id, owner_dsh_session_id, prompt_anchor_message_id,
+          activity_seq, revision_seq, time, kind, status, presentation, display_detail, raw_detail
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        'session-1',
+        'legacy-inline-1',
+        'session-1',
+        'user-1',
+        215,
+        head + 1,
+        1_700_000_001_000,
+        'diff',
+        'completed',
+        'Legacy inline diff',
+        JSON.stringify(sharedDisplay),
+        largeRaw,
+      )
+    } finally {
+      db.close()
+    }
+    const reopened = createAcpSidecar({ root })
+    sidecars.push(reopened)
+    const legacyBefore = await reopened.activitySummaryPage!(SessionId('session-1'), head, 10)
+    expect(legacyBefore[0]).toMatchObject({
+      activityId: 'legacy-inline-1',
+      detailDeferred: true,
+      detailPaths: ['/work/demo.ts'],
+    })
+    const mig = reopened.migrateActivityPayloads!({ batchSize: 50 })
+    expect(mig.migratedRows).toBeGreaterThanOrEqual(1)
+    expect(mig.remainingLegacyRows).toBe(0)
+    const legacyAfter = await reopened.activityDetailAtRevision!(SessionId('session-1'), head + 1)
+    expect(legacyAfter?.display).toEqual(sharedDisplay)
+    expect(legacyAfter?.rawDetail).toBe(largeRaw)
+  })
+
+  it('does not leak previous rawDetail or rawDetailRef onto live updates that omit them', async () => {
+    const { sidecar } = store()
+    const received: Array<{ revisionSeq: number; rawDetail?: string; rawDetailRef?: string }> = []
+    sidecar.subscribeActivity(SessionId('session-1'), {}, (row) => {
+      received.push({
+        revisionSeq: row.revisionSeq,
+        ...(row.rawDetail === undefined ? {} : { rawDetail: row.rawDetail }),
+        ...(row.rawDetailRef === undefined ? {} : { rawDetailRef: row.rawDetailRef }),
+      })
+    })
+    await sidecar.upsertActivity(
+      activity('act-clear-raw', 1_700_000_000_001, {
+        status: 'running',
+        rawDetail: 'initial raw',
+        rawDetailRef: 'ref-1',
+      }),
+    )
+    const updated = await sidecar.upsertActivity(
+      activity('act-clear-raw', 1_700_000_000_002, {
+        status: 'completed',
+      }),
+    )
+    expect(updated.rawDetail).toBeUndefined()
+    expect(updated.rawDetailRef).toBeUndefined()
+    expect(received[1]).toEqual({ revisionSeq: 2 })
+    const reread = await sidecar.activityDetailAtRevision!(SessionId('session-1'), 2)
+    expect(reread?.rawDetail).toBeUndefined()
+    expect(reread?.rawDetailRef).toBeUndefined()
+  })
+
+  it('enforces bounded payload budget by expiring oldest sessions while preserving contiguous revisions and detailPaths', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-acp-budget-'))
+    roots.push(root)
+    let clock = 1_700_000_000_000
+    const sidecar = createAcpSidecar({
+      root,
+      now: () => clock,
+      activityMaxPayloadBytes: 2_500,
+      activityProtectRecentMs: 10_000,
+      activityMaintenanceEveryWrites: 1_000,
+    })
+    sidecars.push(sidecar)
+
+    const makeUniqueDisplay = (seed: number) => ({
+      diffs: [
+        {
+          path: `/work/file-${String(seed)}.ts`,
+          oldText: Array.from({ length: 120 }, (_, i) => `old-${String(seed)}-${String(i)}-${String((i * 7919) % 997)}`).join('\n'),
+          newText: Array.from({ length: 120 }, (_, i) => `new-${String(seed)}-${String(i)}-${String((i * 6151) % 991)}`).join('\n'),
+        },
+      ],
+    })
+
+    // Write an old session and a recent protected session.
+    await sidecar.upsertActivity({
+      ...activity('old-1', clock, {
+        dshSessionId: 'session-old',
+        ownerDshSessionId: 'session-old',
+        status: 'running',
+        display: makeUniqueDisplay(1),
+      }),
+    })
+    await sidecar.upsertActivity({
+      ...activity('old-1', clock + 1, {
+        dshSessionId: 'session-old',
+        ownerDshSessionId: 'session-old',
+        status: 'completed',
+        display: makeUniqueDisplay(2),
+      }),
+    })
+
+    clock += 60_000 // Advance beyond protectRecentMs
+    await sidecar.upsertActivity({
+      ...activity('new-1', clock, {
+        dshSessionId: 'session-new',
+        ownerDshSessionId: 'session-new',
+        status: 'completed',
+        display: makeUniqueDisplay(3),
+      }),
+    })
+
+    const result = sidecar.enforceActivityStorageBudget!({ protectSessionId: 'session-new' })
+    expect(result.trimmedSessions).toBe(1)
+    expect(result.evictedDisplayRows).toBe(2)
+    expect(result.removedPayloads).toBeGreaterThanOrEqual(2)
+    expect(result.bytesAfter).toBeLessThan(result.bytesBefore)
+
+    // Contiguous revision_seq 1..2 on session-old is strictly preserved, with graceful unavailable display.
+    const oldPages = await sidecar.activityPage(SessionId('session-old'), 0, 10)
+    expect(oldPages.map((r) => r.revisionSeq)).toEqual([1, 2])
+    expect(oldPages[0]?.display).toEqual({ unavailable: 'too-large' })
+    expect(oldPages[1]?.display).toEqual({ unavailable: 'too-large' })
+
+    // Protected recent session retains its complete lossless display.
+    const recentFull = await sidecar.activityDetailAtRevision!(SessionId('session-new'), 1)
+    expect(recentFull?.display?.diffs?.[0]?.path).toBe('/work/file-3.ts')
+  })
+
+  it('lists all delegated legacy child projection links beyond the first 200 activities', async () => {
+    const { sidecar } = store()
+    for (let i = 0; i < 205; i += 1) {
+      await sidecar.upsertActivity(activity(`tool-${String(i)}`, 1_700_000_000_000 + i, { status: 'completed' }))
+    }
+    const rawDelegated = JSON.stringify({
+      childConversationId: '11111111-2222-3333-4444-555555555555',
+      projectedChildSessionId: 'session-projected-child-206',
+      note: 'x'.repeat(1_200),
+    })
+    await sidecar.upsertActivity(
+      activity('anchor:delegated-record:11111111-2222-3333-4444-555555555555', 1_700_000_001_000, {
+        kind: 'delegated',
+        status: 'completed',
+        rawDetail: rawDelegated,
+      }),
+    )
+    const links = await sidecar.listLegacyProjectedChildLinks!(SessionId('session-1'))
+    expect(links).toHaveLength(1)
+    expect(JSON.parse(links[0]!.rawDetail)).toMatchObject({
+      projectedChildSessionId: 'session-projected-child-206',
+    })
+  })
 })
 
 describe('ACP client activity journal cursor', () => {
