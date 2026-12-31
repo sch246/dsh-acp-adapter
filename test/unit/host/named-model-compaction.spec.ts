@@ -16,6 +16,9 @@ async function arrange(
     | 'before-stock'
     | 'after-stock'
     | 'global'
+    | 'global-passthrough'
+    | 'inner-global'
+    | 'outer-global'
     | 'outer'
     | 'inner'
     | 'outer-veto'
@@ -72,13 +75,20 @@ async function arrange(
     'agent/request',
     async (_payload, inner) => {
       const config = await inner()
-      if (position === 'outer-veto' || position === 'once-veto' || position === 'effort') return config
+      if (
+        position === 'outer-veto' ||
+        position === 'once-veto' ||
+        position === 'effort' ||
+        position === 'global-passthrough' ||
+        position === 'outer-global'
+      )
+        return config
       throw missing
     },
     { prepend: true },
   )
   if (position === 'before-stock') registerForeign(true)
-  if (position === 'global') registerForeign(false, true)
+  if (position === 'global' || position === 'global-passthrough') registerForeign(false, true)
   if (position === 'inner-short') root.on('agent/request', async () => next, { prepend: true })
   if (position === 'effort')
     root.on('agent/request', async (_payload, inner) => ({
@@ -102,6 +112,7 @@ async function arrange(
     })
   })
   if (position === 'outer') registerForeign(true)
+  if (position === 'outer-global') registerForeign(true, true)
   if (position === 'once-veto')
     root.once(
       'agent/request',
@@ -112,6 +123,7 @@ async function arrange(
       { prepend: true },
     )
   if (position === 'inner') registerForeign()
+  if (position === 'inner-global') registerForeign(false, true)
   if (position === 'outer-veto')
     root.on(
       'agent/request',
@@ -138,7 +150,7 @@ async function arrange(
   return { run, confirmed, refused, foreign, missing, next, prepare, agent, first, controller, receipt: () => prepared }
 }
 
-it.each([undefined, 'inner'] as const)(
+it.each([undefined, 'inner', 'inner-global', 'global-passthrough'] as const)(
   'admits the verified switch and retains complete middleware controls (%s)',
   async (position) => {
     const h = await arrange(position)
@@ -173,7 +185,7 @@ it('allows the actual tool connection to reconfirm only this prepared call on it
   expect(receipt.matches(h.agent.session, step, 'the original binding', h.next)).toBe(false)
 })
 
-it.each(['outer-veto', 'once-veto', 'inner-short', 'outer-short', 'effort'] as const)(
+it.each(['outer-veto', 'once-veto', 'inner-short', 'outer-short', 'effort', 'outer-global'] as const)(
   'cannot change the remote model or prepare a call without complete admission (%s)',
   async (position) => {
     const h = await arrange(position)

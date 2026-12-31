@@ -185,8 +185,33 @@ export function inspectWaterfallChain(
     },
   }
   activeWaterfallProbes.add(probe)
-  const dispatchedCount = scope.events.dispatch('waterfall', [probe, eventName, payload]).length
-  const listeners: WaterfallListenerInfo[] = owners.map((owner) => {
+  let dispatchedCount: number
+  try {
+    dispatchedCount = scope.events.dispatch('waterfall', [probe, eventName, payload]).length
+  } finally {
+    activeWaterfallProbes.delete(probe)
+  }
+  // Cordis `EventsService._resolve` evaluates `hook.global || !filter || filter.call(thisArg, hook.ctx)`,
+  // short-circuiting `probe[Context.filter]` for `{ global: true }` hooks. Read `_hooks[eventName]`
+  // with the exact same predicate when available so global listeners appear at their true dispatch index.
+  const rawHooks = Reflect.get(scope.events as object, '_hooks') as
+    | Record<string, ReadonlyArray<{ readonly ctx?: Context; readonly global?: boolean }>>
+    | undefined
+  const eventHooks = rawHooks?.[eventName]
+  let resolvedOwners: readonly Context[] = owners
+  if (Array.isArray(eventHooks)) {
+    const fromHooks: Context[] = []
+    for (const hook of eventHooks) {
+      if (!hook?.ctx) continue
+      if (hook.global || included.call(carrier, hook.ctx)) {
+        fromHooks.push(hook.ctx)
+      }
+    }
+    if (fromHooks.length === dispatchedCount) {
+      resolvedOwners = fromHooks
+    }
+  }
+  const listeners: WaterfallListenerInfo[] = resolvedOwners.map((owner) => {
     const ownerFiber = owner.fiber
     const pluginName = getSelfPluginEntry(owner)?.options.name
     return {

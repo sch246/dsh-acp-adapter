@@ -898,4 +898,134 @@ describe('ACP turn checkpoints, immutable fork contract, and cascade reclamation
       await adapter.close()
     }
   })
+
+  it('supersedes unconsumed non-human wakeup checkpoints without inflating turnOrdinal or evicting human checkpoints', () => {
+    let clock = 1_700_000_000_000
+    const sidecar = openSidecar(() => {
+      clock += 1_000
+      return clock
+    })
+    const store = sidecar.checkpoints!
+    store.writePolicy({
+      strategy: 'windowed',
+      maxPerSession: 3,
+      recentDenseCount: 2,
+      ttlMs: null,
+    })
+
+    // Human Turn 1 -> checkpoint UUID_CKPT_1 (#1)
+    const r1 = store.recordSettledTurnAndCheckpoint({
+      dshSessionId: 's-wakeup',
+      liveAcpSessionId: UUID_LIVE_1,
+      bindingPayload: JSON.stringify(makeBinding(UUID_LIVE_1, 1)),
+      turnOrdinal: 1,
+      provider: 'acp-antigravity',
+      profileId: 'antigravity',
+      checkpointAcpSessionId: UUID_CKPT_1,
+      supersedePreviousUnconsumed: false,
+    })
+    store.anchorTurnPlacement({ sessionId: 's-wakeup', placementId: 'p-human-1' })
+    expect(r1.reclaimableSessionIds).toEqual([])
+
+    // Human Turn 2 -> checkpoint UUID_CKPT_2 (#2), preserving UUID_CKPT_1 (#1)
+    const r2 = store.recordSettledTurnAndCheckpoint({
+      dshSessionId: 's-wakeup',
+      liveAcpSessionId: UUID_LIVE_1,
+      bindingPayload: JSON.stringify(makeBinding(UUID_LIVE_1, 2)),
+      turnOrdinal: 2,
+      provider: 'acp-antigravity',
+      profileId: 'antigravity',
+      checkpointAcpSessionId: UUID_CKPT_2,
+      supersedePreviousUnconsumed: false,
+    })
+    store.anchorTurnPlacement({
+      sessionId: 's-wakeup',
+      placementId: 'p-human-2',
+      previousTipPlacementId: 'p-human-1',
+    })
+    expect(r2.reclaimableSessionIds).toEqual([])
+
+    // Non-human Subagent Wakeup #1 (no human user input between p-human-2 and p-wake-1):
+    // supersedes UUID_CKPT_2 in place, reclaims UUID_CKPT_2, reuses turnOrdinal #2, and keeps UUID_CKPT_1!
+    const rWake1 = store.recordSettledTurnAndCheckpoint({
+      dshSessionId: 's-wakeup',
+      liveAcpSessionId: UUID_LIVE_1,
+      bindingPayload: JSON.stringify(makeBinding(UUID_LIVE_1, 3)),
+      turnOrdinal: 3,
+      provider: 'acp-antigravity',
+      profileId: 'antigravity',
+      checkpointAcpSessionId: UUID_CKPT_3,
+      supersedePreviousUnconsumed: true,
+    })
+    store.anchorTurnPlacement({
+      sessionId: 's-wakeup',
+      placementId: 'p-wake-1',
+      previousTipPlacementId: 'p-human-2',
+    })
+    expect(rWake1.reclaimableSessionIds).toEqual([UUID_CKPT_2])
+    expect(rWake1.checkpoint?.turnOrdinal).toBe(2)
+
+    // Non-human Subagent Wakeup #2: supersedes UUID_CKPT_3 -> UUID_CKPT_4, still #2, still only 2 rows in window!
+    const rWake2 = store.recordSettledTurnAndCheckpoint({
+      dshSessionId: 's-wakeup',
+      liveAcpSessionId: UUID_LIVE_1,
+      bindingPayload: JSON.stringify(makeBinding(UUID_LIVE_1, 4)),
+      turnOrdinal: 3,
+      provider: 'acp-antigravity',
+      profileId: 'antigravity',
+      checkpointAcpSessionId: UUID_CKPT_4,
+      supersedePreviousUnconsumed: true,
+    })
+    store.anchorTurnPlacement({
+      sessionId: 's-wakeup',
+      placementId: 'p-wake-2',
+      previousTipPlacementId: 'p-wake-1',
+    })
+    expect(rWake2.reclaimableSessionIds).toEqual([UUID_CKPT_3])
+    expect(rWake2.checkpoint?.turnOrdinal).toBe(2)
+    expect(
+      store.listCheckpoints('s-wakeup').map((c) => ({
+        uuid: c.checkpointAcpSessionId,
+        anchor: c.anchorPlacementId,
+        ordinal: c.turnOrdinal,
+      })),
+    ).toEqual([
+      { uuid: UUID_CKPT_1, anchor: 'p-human-1', ordinal: 1 },
+      { uuid: UUID_CKPT_4, anchor: 'p-wake-2', ordinal: 2 },
+    ])
+
+    // Human Turn 3 after wakeup chain: preserves UUID_CKPT_4 (backing Human Turn 3's user edit!) and records #3
+    const r3 = store.recordSettledTurnAndCheckpoint({
+      dshSessionId: 's-wakeup',
+      liveAcpSessionId: UUID_LIVE_1,
+      bindingPayload: JSON.stringify(makeBinding(UUID_LIVE_1, 5)),
+      turnOrdinal: 3,
+      provider: 'acp-antigravity',
+      profileId: 'antigravity',
+      checkpointAcpSessionId: UUID_SUB_CKPT,
+      supersedePreviousUnconsumed: false,
+    })
+    store.anchorTurnPlacement({
+      sessionId: 's-wakeup',
+      placementId: 'p-human-3',
+      previousTipPlacementId: 'p-wake-2',
+    })
+    expect(r3.reclaimableSessionIds).toEqual([])
+    expect(store.listCheckpoints('s-wakeup').map((c) => c.turnOrdinal)).toEqual([1, 2, 3])
+
+    // Guard: if bindingEpoch changed (e.g. user forked & switched back), supersedePreviousUnconsumed NEVER deletes across epochs!
+    const bumpedEpochBinding = { ...makeBinding(UUID_LIVE_1, 6), generation: 3, bindingEpoch: 3 }
+    const rEpochGuard = store.recordSettledTurnAndCheckpoint({
+      dshSessionId: 's-wakeup',
+      liveAcpSessionId: UUID_LIVE_1,
+      bindingPayload: JSON.stringify(bumpedEpochBinding),
+      turnOrdinal: 4,
+      provider: 'acp-antigravity',
+      profileId: 'antigravity',
+      checkpointAcpSessionId: UUID_WORK_A,
+      supersedePreviousUnconsumed: true,
+    })
+    expect(rEpochGuard.reclaimableSessionIds).not.toContain(UUID_SUB_CKPT)
+    expect(store.getCheckpointByAnchor('s-wakeup', 'p-human-3')?.checkpointAcpSessionId).toBe(UUID_SUB_CKPT)
+  })
 })

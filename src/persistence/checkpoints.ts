@@ -158,6 +158,35 @@ interface RawCheckpointRow {
   created_at: number
 }
 
+function sameBindingContinuity(leftPayload: string, rightPayload: string): boolean {
+  try {
+    const left = JSON.parse(leftPayload) as {
+      readonly agentSessionId?: unknown
+      readonly generation?: unknown
+      readonly bindingEpoch?: unknown
+    }
+    const right = JSON.parse(rightPayload) as {
+      readonly agentSessionId?: unknown
+      readonly generation?: unknown
+      readonly bindingEpoch?: unknown
+    }
+    if (
+      typeof left.agentSessionId !== 'string' ||
+      left.agentSessionId.length === 0 ||
+      left.agentSessionId !== right.agentSessionId
+    ) {
+      return false
+    }
+    const leftGen = typeof left.generation === 'number' ? left.generation : 1
+    const rightGen = typeof right.generation === 'number' ? right.generation : 1
+    const leftEpoch = typeof left.bindingEpoch === 'number' ? left.bindingEpoch : leftGen
+    const rightEpoch = typeof right.bindingEpoch === 'number' ? right.bindingEpoch : rightGen
+    return leftGen === rightGen && leftEpoch === rightEpoch
+  } catch {
+    return false
+  }
+}
+
 function mapCheckpointRow(row: RawCheckpointRow): AcpCheckpointStoredRecord {
   return {
     checkpointId: row.checkpoint_id,
@@ -389,6 +418,7 @@ export class AcpCheckpointStore {
     readonly profileId: string
     readonly assistantMessageId?: string | null
     readonly checkpointAcpSessionId?: string
+    readonly supersedePreviousUnconsumed?: boolean
   }): {
     readonly checkpoint?: AcpCheckpointStoredRecord
     readonly reclaimableSessionIds: readonly string[]
@@ -400,15 +430,70 @@ export class AcpCheckpointStore {
     if (pending !== undefined) this.pendingAnchors.delete(input.dshSessionId)
 
     let created: AcpCheckpointStoredRecord | undefined
+    let supersededOrdinal: number | undefined
     const evictedCandidates: string[] = []
 
     db.exec('BEGIN IMMEDIATE')
     try {
       if (input.checkpointAcpSessionId !== undefined && input.checkpointAcpSessionId.trim().length > 0) {
+        if (input.supersedePreviousUnconsumed === true) {
+          const prevSettled = db
+            .prepare(
+              `SELECT acp_session_id, binding_payload, checkpoint_id
+               FROM acp_settled_turns WHERE dsh_session_id = ?`,
+            )
+            .get(input.dshSessionId) as
+            | {
+                acp_session_id: string
+                binding_payload: string
+                checkpoint_id: string | null
+              }
+            | undefined
+          if (
+            prevSettled?.checkpoint_id &&
+            prevSettled.acp_session_id === input.liveAcpSessionId &&
+            sameBindingContinuity(prevSettled.binding_payload, input.bindingPayload)
+          ) {
+            const prevCkpt = db
+              .prepare(
+                `SELECT checkpoint_id, acp_session_id, source_acp_session_id, anchor_placement_id, turn_ordinal
+                 FROM acp_checkpoints
+                 WHERE dsh_session_id = ? AND checkpoint_id = ?`,
+              )
+              .get(input.dshSessionId, prevSettled.checkpoint_id) as
+              | {
+                  checkpoint_id: string
+                  acp_session_id: string
+                  source_acp_session_id: string
+                  anchor_placement_id: string | null
+                  turn_ordinal: number
+                }
+              | undefined
+            const sharedWithOtherBranchTip =
+              prevCkpt?.anchor_placement_id !== undefined && prevCkpt.anchor_placement_id !== null
+                ? db
+                    .prepare(
+                      `SELECT 1 FROM acp_branch_bindings
+                       WHERE dsh_session_id = ? AND tip_placement_id = ? AND acp_session_id != ?`,
+                    )
+                    .get(input.dshSessionId, prevCkpt.anchor_placement_id, input.liveAcpSessionId) !== undefined
+                : false
+            if (
+              prevCkpt !== undefined &&
+              prevCkpt.source_acp_session_id === input.liveAcpSessionId &&
+              !sharedWithOtherBranchTip
+            ) {
+              db.prepare(`DELETE FROM acp_checkpoints WHERE checkpoint_id = ?`).run(prevCkpt.checkpoint_id)
+              evictedCandidates.push(prevCkpt.acp_session_id)
+              supersededOrdinal = prevCkpt.turn_ordinal
+            }
+          }
+        }
+
         const checkpointId = `ckpt_${randomUUID()}`
         const anchorPlacementId = pending?.placementId ?? null
         const assistantMessageId = pending?.assistantMessageId ?? input.assistantMessageId ?? null
-        const turnOrdinal = pending?.turnOrdinal ?? input.turnOrdinal
+        const turnOrdinal = pending?.turnOrdinal ?? supersededOrdinal ?? input.turnOrdinal
         db.prepare(
           `INSERT INTO acp_checkpoints (
              checkpoint_id, dsh_session_id, acp_session_id, source_acp_session_id, binding_payload,
@@ -446,6 +531,7 @@ export class AcpCheckpointStore {
         }
       }
 
+      const settledTurnOrdinal = created?.turnOrdinal ?? pending?.turnOrdinal ?? input.turnOrdinal
       db.prepare(
         `INSERT INTO acp_settled_turns (
            dsh_session_id, acp_session_id, binding_payload, turn_ordinal, checkpoint_id, assistant_message_id, updated_at
@@ -461,7 +547,7 @@ export class AcpCheckpointStore {
         input.dshSessionId,
         input.liveAcpSessionId,
         input.bindingPayload,
-        input.turnOrdinal,
+        settledTurnOrdinal,
         created?.checkpointId ?? null,
         pending?.assistantMessageId ?? input.assistantMessageId ?? null,
         now,

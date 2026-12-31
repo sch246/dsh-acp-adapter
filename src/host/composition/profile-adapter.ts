@@ -2560,6 +2560,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         originalInputSeq = recovered.ticket.committed.inputSeq
         messages = messages.map((input) => (input.id === retry.id ? recovered.input : input))
       }
+      let promptIncludesHumanUser = messages.some((message) => message.source.kind === 'user')
       const captureRemoteCancellationHook = (proof: CurrentStepProof | undefined) =>
         proof === undefined
           ? undefined
@@ -4351,8 +4352,10 @@ export class AcpProfileAdapter extends LlmAdapter {
             const previousSuccessfulToolResultConfirmed = successfulToolResultConfirmed
             const previousRemoteCancellationHook = remoteCancellationHook
             const previousSystem = promptSystem
+            const previousIncludesHumanUser = promptIncludesHumanUser
             const restoreSegment = reply.holdSteeringBoundary()
             restoreProjection = (): void => {
+              promptIncludesHumanUser = previousIncludesHumanUser
               promptSystem = previousSystem
               steeringInstructionsPending = false
               updateDeliveredHostInstructions()
@@ -4367,6 +4370,9 @@ export class AcpProfileAdapter extends LlmAdapter {
               successfulToolResultEligible = previousSuccessfulToolResultEligible
               successfulToolResultConfirmed = previousSuccessfulToolResultConfirmed
               restoreSegment()
+            }
+            if (nextMessages.some((message) => message.source.kind === 'user')) {
+              promptIncludesHumanUser = true
             }
             // Steering may replace Host context again before this provider
             // attempt settles. Do not certify its original context as current.
@@ -4981,14 +4987,19 @@ export class AcpProfileAdapter extends LlmAdapter {
                 const existingMaxOrdinal = durableSidecar.checkpoints
                   .listCheckpoints(sessionKey)
                   .reduce((max, item) => Math.max(max, item.turnOrdinal), 0)
+                const nextTurnOrdinal =
+                  existingMaxOrdinal > 0
+                    ? existingMaxOrdinal + 1
+                    : Math.max(1, continuationBinding.committedPromptOrdinal ?? 1)
                 const recorded = durableSidecar.checkpoints.recordSettledTurnAndCheckpoint({
                   dshSessionId: sessionKey,
                   liveAcpSessionId: continuationBinding.agentSessionId,
                   bindingPayload: JSON.stringify(continuationBinding),
-                  turnOrdinal: Math.max(1, continuationBinding.committedPromptOrdinal ?? 1, existingMaxOrdinal + 1),
+                  turnOrdinal: nextTurnOrdinal,
                   provider: continuationBinding.provider,
                   profileId: self.profileId,
                   ...(checkpointAcpSessionId === undefined ? {} : { checkpointAcpSessionId }),
+                  supersedePreviousUnconsumed: !promptIncludesHumanUser,
                 })
                 if (recorded.reclaimableSessionIds.length > 0) {
                   void self.reclaimAntigravityUuids(recorded.reclaimableSessionIds).catch(() => undefined)
