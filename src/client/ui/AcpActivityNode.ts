@@ -2,6 +2,7 @@ import type { PropsRenderFactories } from '@deepseek-ai/dsh-client-ui-slots'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { activityDiffsOf } from '../../contract/activity-diffs.ts'
+import { foldedToolContent, sameActivityOwner, toolContentIdentity } from '../../contract/activity-ownership.ts'
 import { activityHostTerminalOutcome } from '../../contract/terminal-outcome.ts'
 import { activityHostToolControlOutcome } from '../../contract/tool-control-outcome.ts'
 import {
@@ -377,35 +378,6 @@ export function usesNativeActivityToolProjection(row: Pick<AcpActivityView, 'kin
   return row.kind === 'tool' && row.status !== 'unfinished'
 }
 
-function sameActivityOwner(left: AcpActivityView, right: AcpActivityView): boolean {
-  return (
-    left.dshSessionId === right.dshSessionId &&
-    left.ownerDshSessionId === right.ownerDshSessionId &&
-    left.promptAnchorMessageId === right.promptAnchorMessageId
-  )
-}
-
-function toolCallIdOfRoot(row: AcpActivityView): string | undefined {
-  const anchoredPrefix = `${row.promptAnchorMessageId}:tool:`
-  if (row.activityId.startsWith(anchoredPrefix)) return row.activityId.slice(anchoredPrefix.length)
-  if (row.activityId.startsWith('tool:')) return row.activityId.slice('tool:'.length)
-  return undefined
-}
-
-function toolContentIdentity(row: AcpActivityView): { readonly toolCallId: string } | undefined {
-  const anchoredPrefix = `${row.promptAnchorMessageId}:`
-  const relativeId = row.activityId.startsWith(anchoredPrefix)
-    ? row.activityId.slice(anchoredPrefix.length)
-    : row.activityId
-  const contentPrefix = relativeId.startsWith('part:') ? 'part:' : relativeId.startsWith('tool:') ? 'tool:' : undefined
-  if (contentPrefix === undefined) return undefined
-  const match = /^([\s\S]*):(0|[1-9]\d*):(diff|terminal|resource|content)$/.exec(relativeId.slice(contentPrefix.length))
-  if (match === null) return undefined
-  const expectedKind =
-    match[3] === 'diff' ? 'diff' : match[3] === 'terminal' ? 'terminal' : match[3] === 'resource' ? 'resource' : 'other'
-  return row.kind === expectedKind ? { toolCallId: match[1]! } : undefined
-}
-
 /** Only adapter-owned metadata identifies a fallback; Agent titles remain wire data. */
 function emptyToolPlaceholder(row: AcpActivityView, detail: unknown): boolean {
   if (row.kind !== 'tool' || !record(detail) || detail.titleSource !== 'adapter-fallback') return false
@@ -460,15 +432,7 @@ function activityTitle(row: AcpActivityView, t: ActivityNodeProps['t']): string 
  * into the source call. This leaves exactly one visible row per ACP Tool call.
  */
 export function visibleActivityRows(rows: readonly AcpActivityView[]): readonly ActivityPresentationRow[] {
-  const roots = new Map<string, AcpActivityView[]>()
-  for (const row of rows) {
-    if (row.kind !== 'tool') continue
-    const id = toolCallIdOfRoot(row)
-    if (id === undefined) continue
-    const owners = roots.get(id)
-    if (owners === undefined) roots.set(id, [row])
-    else owners.push(row)
-  }
+  const isFolded = foldedToolContent(rows)
   const projectionRows = rows.filter((row) => activityRole(row) === 'projection')
   const delegationWindows = projectionRows.flatMap((projectionRow) => {
     const detail = detailValue(projectionRow)
@@ -487,11 +451,7 @@ export function visibleActivityRows(rows: readonly AcpActivityView[]): readonly 
   // The parent row already retains the update detail, while the sidecar keeps
   // every child revision for audit. Keep only one top-level Chat row per tool.
   return rows
-    .filter((row) => {
-      if (activityRole(row) !== 'normal') return false
-      const content = row.kind === 'tool' ? undefined : toolContentIdentity(row)
-      return content === undefined || !roots.get(content.toolCallId)?.some((root) => sameActivityOwner(root, row))
-    })
+    .filter((row) => activityRole(row) === 'normal' && !isFolded(row))
     .map((row) => {
       const projection = delegationWindows.find((window) => window.root === row)?.projectionRow
       const projectedChild = projection === undefined ? undefined : completedProjectedChild(projection)

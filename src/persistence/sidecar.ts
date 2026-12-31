@@ -11,6 +11,7 @@ import {
   boundedActivityPresentation,
   type AcpActivityPresentation,
 } from '../domain/policy/activity-presentation.ts'
+import { foldedToolContent } from '../contract/activity-ownership.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import path from 'node:path'
@@ -2830,11 +2831,23 @@ class SidecarStore implements AcpSidecar {
           ? ((this.stmtActivityOpening?.all(sessionId, throughRevision, sessionId) ?? []) as unknown as ActivityRow[])
           : this.activityOpeningRows(db, sessionId, throughRevision, filter)
       const resolver = this.createCachedPayloadResolver()
-      return Promise.resolve(
-        rows
-          .map((row) => rowToActivitySummary(row, resolver))
-          .filter((row): row is AcpActivitySummaryRecord => row !== undefined),
-      )
+      // Only a complete, fixed-head view can prove an asset is folded into a tool.
+      // Keep its exact revision address, but don't inflate its second copy of the output.
+      const metadata = rows.map(readActivityMetadata)
+      const isFolded = foldedToolContent(metadata.filter((base) => base !== undefined))
+      const result: AcpActivitySummaryRecord[] = []
+      for (const [index, row] of rows.entries()) {
+        const base = metadata[index]
+        if (base === undefined) continue
+        if (isFolded(base)) {
+          const detailPaths = parseDetailPathsJson(row.detail_paths_json)
+          result.push({ ...base, detailDeferred: true, ...(detailPaths === undefined ? {} : { detailPaths }) })
+          continue
+        }
+        const summary = rowToActivitySummary(row, resolver, base)
+        if (summary !== undefined) result.push(openingToolSummary(summary))
+      }
+      return Promise.resolve(result)
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
     }
@@ -4691,12 +4704,41 @@ function summarizeActivityRecord(row: AcpActivityRecord): AcpActivitySummaryReco
   }
 }
 
-/**
- * Storage-boundary summary projection matching remote `activitySummary()` bit-for-bit.
- * Deferred rows avoid hydrating large compressed display/raw blobs from `activity_payloads`.
- */
-function rowToActivitySummary(row: ActivityRow, resolvePayload: PayloadResolver): AcpActivitySummaryRecord | undefined {
-  const base = readActivityMetadata(row)
+/** A single ACP text atom is already the native card's output. Drop only its identical
+ * string fallback; structured terminal outcomes and distinct captions stay intact.
+ * Exact revision reads and the audit journal always retain both fields. */
+function openingToolSummary(row: AcpActivitySummaryRecord): AcpActivitySummaryRecord {
+  if (row.kind !== 'tool' || row.status !== 'completed' || row.rawDetail === undefined) return row
+  let detail: unknown
+  try {
+    detail = JSON.parse(row.rawDetail)
+  } catch {
+    return row
+  }
+  if (!isPlainObject(detail) || typeof detail.rawOutput !== 'string' || !Array.isArray(detail.content)) return row
+  const [atom] = detail.content
+  if (
+    detail.content.length !== 1 ||
+    !isPlainObject(atom) ||
+    atom.type !== 'content' ||
+    !isPlainObject(atom.content) ||
+    atom.content.type !== 'text' ||
+    atom.content.text !== detail.rawOutput
+  )
+    return row
+  // Terminal cards can consume this atom as a status rather than as stdout.
+  const text = detail.rawOutput.trim()
+  if (!text || /^Exited with code -?\d+$/.test(text)) return row
+  delete detail.rawOutput
+  return { ...row, rawDetail: JSON.stringify(detail) }
+}
+
+/** Deferred rows avoid hydrating large compressed display/raw blobs from `activity_payloads`. */
+function rowToActivitySummary(
+  row: ActivityRow,
+  resolvePayload: PayloadResolver,
+  base = readActivityMetadata(row),
+): AcpActivitySummaryRecord | undefined {
   if (base === undefined) return undefined
   const hasInlineDisplay = typeof row.display_detail === 'string'
   const hasOffloadedDisplay = typeof row.display_payload_hash === 'string'
