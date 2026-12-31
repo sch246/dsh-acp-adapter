@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { AssistantStreamAccumulator, type AssistantMessage } from '@deepseek-ai/dsh-llm'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { z } from 'zod'
 import { redactSecretText } from '../../domain/observability/redaction.ts'
 import type { AcpSidecar } from '../../persistence/sidecar.ts'
 import type { NormalizedAgyStep } from './antigravity-live-writer.ts'
@@ -216,6 +217,18 @@ function buildCheckpointNoticeText(stepObj: NormalizedAgyStep): string {
     parts.push('', preview)
   }
   return parts.join('\n')
+}
+
+const checkpointTimestamp = z.iso.datetime({ offset: true })
+
+function buildCheckpointNoticeSummary(stepObj: NormalizedAgyStep): string {
+  const base = `Antigravity 上下文压缩 (CHECKPOINT #${String(stepObj.stepIndex)})`
+  const createdAt = checkpointTimestamp.safeParse(stepObj.createdAt?.trim())
+  if (!createdAt.success) return base
+  const date = new Date(createdAt.data)
+  const local = date.toLocaleString('sv-SE', { timeZoneName: 'longOffset', hourCycle: 'h23' })
+  // Native notice rows ellipsize the end of the summary on narrow screens.
+  return `${local.replace('GMT', 'UTC')} · ${base}`
 }
 
 function buildMainAssistantPayload(
@@ -723,7 +736,7 @@ export class AntigravityMainTranscriptSync {
                   source: {
                     kind: 'runtime-context',
                     form: 'notice',
-                    summary: `Antigravity 上下文压缩 (CHECKPOINT #${String(seg.step.stepIndex)})`,
+                    summary: buildCheckpointNoticeSummary(seg.step),
                   },
                 } as never,
                 { surfaceOp: 'append' },
@@ -927,7 +940,7 @@ export class AntigravityMainTranscriptSync {
             source: {
               kind: 'runtime-context',
               form: 'notice',
-              summary: `Antigravity 上下文压缩 (CHECKPOINT #${String(cp.stepIndex)})`,
+              summary: buildCheckpointNoticeSummary(cp),
             },
           } as never,
           { surfaceOp: 'append' },

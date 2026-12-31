@@ -41,6 +41,7 @@ export interface NormalizedAgyToolCall {
 export interface NormalizedAgyStep {
   readonly stepIndex: number
   readonly type: string
+  readonly createdAt?: string | undefined
   readonly status?: string | undefined
   readonly model?: string | undefined
   readonly thinking: string

@@ -424,6 +424,7 @@ export function normalizeAgyTranscriptSteps(records: readonly JsonlTailRecord[])
     byStep.set(stepIndex, {
       stepIndex,
       type: typeof obj.type === 'string' ? obj.type : 'UNKNOWN',
+      createdAt: typeof obj.created_at === 'string' ? obj.created_at : undefined,
       status: typeof obj.status === 'string' ? obj.status : undefined,
       model: typeof obj.model === 'string' ? obj.model : undefined,
       thinking: typeof obj.thinking === 'string' ? obj.thinking : '',
