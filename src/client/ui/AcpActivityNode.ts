@@ -407,11 +407,27 @@ function toolContentIdentity(row: AcpActivityView): { readonly toolCallId: strin
 }
 
 /** Only adapter-owned metadata identifies a fallback; Agent titles remain wire data. */
-function emptyToolPlaceholder(row: AcpActivityView): boolean {
-  const detail = detailValue(row)
+function emptyToolPlaceholder(row: AcpActivityView, detail: unknown): boolean {
   if (row.kind !== 'tool' || !record(detail) || detail.titleSource !== 'adapter-fallback') return false
   const { titleSource: _titleSource, ...content } = detail
   return !hasMeaningfulDetail(content)
+}
+
+// The journal replaces a row on revision or hydration. Cache only its classification,
+// not parsed tool payloads or visibility decisions that depend on other rows.
+type ActivityRole = 'live' | 'projection' | 'placeholder' | 'normal'
+const activityRoles = new WeakMap<AcpActivityView, ActivityRole>()
+
+function activityRole(row: AcpActivityView): ActivityRole {
+  const cached = activityRoles.get(row)
+  if (cached !== undefined) return cached
+  const detail = detailValue(row)
+  let role: ActivityRole = 'normal'
+  if (row.kind === 'delegated' && record(detail) && detail.kind === 'agy-subagent-live') role = 'live'
+  else if (projectionMetadata(detail)) role = 'projection'
+  else if (emptyToolPlaceholder(row, detail)) role = 'placeholder'
+  activityRoles.set(row, role)
+  return role
 }
 
 function activityTitle(row: AcpActivityView, t: ActivityNodeProps['t']): string {
@@ -444,7 +460,16 @@ function activityTitle(row: AcpActivityView, t: ActivityNodeProps['t']): string 
  * into the source call. This leaves exactly one visible row per ACP Tool call.
  */
 export function visibleActivityRows(rows: readonly AcpActivityView[]): readonly ActivityPresentationRow[] {
-  const projectionRows = rows.filter((row) => projectionMetadata(detailValue(row)) || isAgySubagentLiveRow(row))
+  const roots = new Map<string, AcpActivityView[]>()
+  for (const row of rows) {
+    if (row.kind !== 'tool') continue
+    const id = toolCallIdOfRoot(row)
+    if (id === undefined) continue
+    const owners = roots.get(id)
+    if (owners === undefined) roots.set(id, [row])
+    else owners.push(row)
+  }
+  const projectionRows = rows.filter((row) => activityRole(row) === 'projection')
   const delegationWindows = projectionRows.flatMap((projectionRow) => {
     const detail = detailValue(projectionRow)
     if (!projectionMetadata(detail) || typeof detail.sourceToolCallId !== 'string') return []
@@ -461,28 +486,11 @@ export function visibleActivityRows(rows: readonly AcpActivityView[]): readonly 
   // ACP tool content is a child asset of its tool call, not another operation.
   // The parent row already retains the update detail, while the sidecar keeps
   // every child revision for audit. Keep only one top-level Chat row per tool.
-  const visibleToolRoots = rows
-    .filter((row) => row.kind === 'tool')
-    .flatMap((row) => {
-      const toolCallId = toolCallIdOfRoot(row)
-      return toolCallId === undefined ? [] : [{ row, toolCallId }]
-    })
   return rows
     .filter((row) => {
-      // Devin can publish an id-only child lifecycle row before the actual
-      // delegation evidence arrives. It has no user-visible operation or data;
-      // showing the adapter's fallback title would create a transient duplicate.
-      if (emptyToolPlaceholder(row)) return false
-      if (projectionRows.includes(row)) return false
-      const contentIdentity = row.kind === 'tool' ? undefined : toolContentIdentity(row)
-      if (
-        contentIdentity !== undefined &&
-        visibleToolRoots.some(
-          (root) => sameActivityOwner(root.row, row) && root.toolCallId === contentIdentity.toolCallId,
-        )
-      )
-        return false
-      return true
+      if (activityRole(row) !== 'normal') return false
+      const content = row.kind === 'tool' ? undefined : toolContentIdentity(row)
+      return content === undefined || !roots.get(content.toolCallId)?.some((root) => sameActivityOwner(root, row))
     })
     .map((row) => {
       const projection = delegationWindows.find((window) => window.root === row)?.projectionRow
@@ -523,9 +531,7 @@ function formatElapsedMs(ms: number): string {
 }
 
 export function isAgySubagentLiveRow(row: AcpActivityView | undefined): boolean {
-  if (row?.kind !== 'delegated') return false
-  const detail = detailValue(row)
-  return record(detail) && detail.kind === 'agy-subagent-live'
+  return row?.kind === 'delegated' && activityRole(row) === 'live'
 }
 
 function AgyLiveElapsed({

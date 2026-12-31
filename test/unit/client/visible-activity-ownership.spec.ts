@@ -38,6 +38,28 @@ const content = (call: string, seq: number, namespace: 'tool' | 'part' = 'part')
 })
 
 describe('delegated activity ownership', () => {
+  it('reuses visibility for unchanged rows but recomputes it for replacement details and new siblings', () => {
+    const original = tool('a', 1)
+    let reads = 0
+    const root = {
+      ...original,
+      get rawDetail() {
+        reads++
+        return original.rawDetail
+      },
+    }
+    const child = content('a', 2)
+    expect(visibleActivityRows([child])).toEqual([child])
+    expect(visibleActivityRows([root, child])[0]).toBe(root)
+    const initialReads = reads
+    expect(visibleActivityRows([root, child, tool('b', 3)])).toHaveLength(2)
+    expect(reads).toBe(initialReads)
+    const placeholder = { ...original, rawDetail: '{"titleSource":"adapter-fallback"}' }
+    expect(visibleActivityRows([placeholder, child])).toEqual([])
+    expect(visibleActivityRows([child])).toEqual([child])
+    expect(visibleActivityRows([{ ...original, revisionSeq: 2 }])).toHaveLength(1)
+  })
+
   it('preserves an independent parent read made after a delegation tool', () => {
     const rows = visibleActivityRows([tool('delegate-a', 1), tool('parent-read', 2), projection('delegate-a', 3)])
     expect(rows.map((row) => row.activityId)).toEqual(['user-1:tool:delegate-a', 'user-1:tool:parent-read'])
@@ -104,8 +126,10 @@ describe('delegated activity ownership', () => {
     ['dshSessionId', { dshSessionId: 'other-session' }],
     ['ownerDshSessionId', { ownerDshSessionId: 'other-owner' }],
     ['promptAnchorMessageId', { promptAnchorMessageId: 'another-anchor' }],
-  ] as const)('does not attach a projection from a different %s', (_field, mismatch) => {
-    const rows = visibleActivityRows([tool('a', 1), { ...projection('a', 2), ...mismatch }])
+  ] as const)('does not attach a projection or hide content from a different %s', (_field, mismatch) => {
+    const otherContent = { ...content('a', 3), activityId: 'part:a:0:content', ...mismatch }
+    const rows = visibleActivityRows([tool('a', 1), { ...projection('a', 2), ...mismatch }, otherContent])
     expect(rows.find((row) => row.activityId === 'user-1:tool:a')?.projectedChild).toBeUndefined()
+    expect(rows).toContain(otherContent)
   })
 })
