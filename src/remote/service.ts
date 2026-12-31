@@ -1101,13 +1101,14 @@ export class AcpRemoteService extends TypertRemoteService {
     let wake: (() => void) | undefined
     let openingHead = 0
     let closed = false
-    // The production sidecar commits each revision under one synchronous
-    // transaction and notifies subscribers immediately after commit. Those
-    // notifications therefore arrive once, in strictly increasing revision
-    // order. A high-water mark handles duplicate/stale delivery without
-    // retaining every revision for the lifetime of this stream.
+    // Notifications are local to one Host. A draining writer shares the SQLite
+    // journal, not our listener set. Only the durable revision orders both sources.
     let lastDeliveredRevision = 0
+    let repairThrough = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
     const wakeWaiter = () => {
+      clearTimeout(timer)
+      timer = undefined
       const resolve = wake
       wake = undefined
       resolve?.()
@@ -1159,17 +1160,44 @@ export class AcpRemoteService extends TypertRemoteService {
       }
       yield { type: 'opened', cursor: openingHead, activities, head: openingHead }
       while (!signal.aborted) {
-        while (queue.length > 0) {
-          const activity = queue.shift()!
-          if (activity.revisionSeq <= lastDeliveredRevision) continue
-          lastDeliveredRevision = activity.revisionSeq
-          yield { type: 'entry', activity }
+        const next = queue[0]
+        if (next && next.revisionSeq <= lastDeliveredRevision + 1) {
+          queue.shift()
+          if (next.revisionSeq <= lastDeliveredRevision) continue
+          lastDeliveredRevision = next.revisionSeq
+          yield { type: 'entry', activity: next }
+          continue
         }
-        if (signal.aborted) break
+        // A local commit can overtake the final remote commits at handoff.
+        // Page the gap before emitting it, even when there is no idle period.
+        if (next) repairThrough = Math.max(repairThrough, next.revisionSeq - 1)
+        if (repairThrough > lastDeliveredRevision) {
+          const page = source.summaryPage
+            ? await source.summaryPage(sessionId, lastDeliveredRevision, limit, undefined, repairThrough)
+            : (await source.page(sessionId, lastDeliveredRevision, limit, undefined, repairThrough)).map(
+                activitySummary,
+              )
+          if (signal.aborted) return
+          if (!page.length) throw new Error('ACP activity journal missing committed revisions')
+          for (const activity of page) {
+            if (signal.aborted) return
+            if (activity.revisionSeq !== lastDeliveredRevision + 1) {
+              throw new Error('ACP activity journal returned a non-contiguous revision')
+            }
+            lastDeliveredRevision = activity.revisionSeq
+            yield { type: 'entry', activity }
+          }
+          continue
+        }
+        // One indexed head read per idle second, only while a consumer is waiting.
+        // No background timer while yielding frames or after cancellation.
         await new Promise<void>((resolve) => {
           wake = resolve
+          timer = setTimeout(wakeWaiter, 1_000)
+          timer.unref()
           if (signal.aborted) wakeWaiter()
         })
+        if (!signal.aborted && queue.length === 0) repairThrough = await source.head(sessionId)
       }
     } finally {
       closed = true

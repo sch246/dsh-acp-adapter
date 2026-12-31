@@ -59,6 +59,8 @@ it('defers large content in snapshots, repair pages, opening and live frames; pr
   if (first.value?.type !== 'opened') throw new Error('opening missing')
   assertLean(first.value.activities[0]!)
   emit({ ...large, revisionSeq: 3 })
+  // The journal already contains revision 2 even though the first local notification is 3.
+  expect((await stream.next()).value).toMatchObject({ type: 'entry', activity: { revisionSeq: 2 } })
   const live = await stream.next()
   expect(live.value).toMatchObject({ type: 'entry', activity: { detailDeferred: true, revisionSeq: 3 } })
   abort.abort()

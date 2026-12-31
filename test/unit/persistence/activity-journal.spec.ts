@@ -1,3 +1,6 @@
+/** Follow must deliver the shared SQLite commit order, even across independent Host instances. */
+import { Context } from '@deepseek-ai/cordis'
+import { AcpRemoteService } from '../../../src/remote/service.ts'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -38,6 +41,48 @@ function activity(id: string, time: number | undefined = 1_700_000_000_000, over
 }
 
 describe('ACP activity journal', () => {
+  it('follows a draining writer without reconnecting or skipping its last revisions on handoff', async () => {
+    const { root, sidecar: draining } = store()
+    const id = SessionId('session-1')
+    const initial = await draining.upsertActivity(activity('before'))
+    const active = createAcpSidecar({ root })
+    sidecars.push(active)
+    const remote = new AcpRemoteService(new Context(), {
+      registry: { agents: () => new Map(), probeCacheFor: () => undefined },
+      activityAccess: (session) => session === id,
+      activityTimeline: {
+        snapshot: () => active.activitySnapshot(id),
+        page: (_, after, limit) => active.activityPage(id, after, limit),
+        summaryPage: (_, after, limit, filter, through) =>
+          active.activitySummaryPage!(id, after, limit, filter, through),
+        head: () => active.activityHead(id),
+        subscribe: (_, filter, listener) => active.subscribeActivity(id, filter ?? {}, listener),
+      },
+    })
+    const abort = new AbortController()
+    const deadline = setTimeout(() => abort.abort(), 4000)
+    const stream = remote.activityFollow(id, { limit: 1 }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      expect((await stream.next()).value).toMatchObject({ type: 'opened', cursor: initial.revisionSeq })
+      const pending = stream.next()
+      const external = await draining.upsertActivity(activity('external'))
+      expect((await pending).value).toMatchObject({ type: 'entry', activity: external })
+      const completed = await draining.upsertActivity(activity('external', undefined, { status: 'completed' }))
+      const last = await draining.upsertActivity(activity('last'))
+      const local = await active.upsertActivity(activity('local'))
+      for (const expected of [completed, last, local]) {
+        expect((await stream.next()).value).toMatchObject({ type: 'entry', activity: expected })
+      }
+      const idleRead = stream.next()
+      abort.abort()
+      expect((await idleRead).done).toBe(true)
+    } finally {
+      clearTimeout(deadline)
+      abort.abort()
+      await stream.return?.()
+    }
+  })
+
   it('keeps full display content beyond audit limits after reopening', async () => {
     const { root, sidecar } = store()
     const text = 'same line\n'.repeat(6000)
